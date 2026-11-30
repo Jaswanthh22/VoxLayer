@@ -24,8 +24,160 @@ let scope = null;
 let previewData = null;
 let previewSheet = 0;
 let previewRequest = 0;
-// Set from /api/status: the largest upload this deployment accepts.
-let maxUploadBytes = Infinity;
+
+// ---- server access
+// Normally the server keeps the files. On hosts without lasting storage (Vercel) this browser keeps them instead,
+// in IndexedDB, and sends them along whenever the server instance that answers doesn't have them yet.
+const configPromise = fetch('/api/config').then((response) => {
+  if (!response.ok) throw new Error('Could not reach the VoxLayer server');
+  return response.json();
+});
+configPromise.catch(() => {});
+
+const REST = {
+  preview: (args) => [`/api/sources/${args.source_id}/preview`],
+  remove: (args) => [`/api/sources/${args.source_id}`, { method: 'DELETE' }],
+  demo: () => ['/api/demo', { method: 'POST' }],
+  ask: (args) => ['/api/ask', jsonPost(args)],
+  apply: (args) => ['/api/edits/apply', jsonPost({ token: args.token })],
+};
+
+function jsonPost(body) {
+  return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+}
+
+async function fetchJson(url, options) {
+  const response = await fetch(url, options);
+  const reply = await response.json().catch(() => null); // hosts can answer with a plain-text error page
+  if (!response.ok || !reply) {
+    const detail = typeof reply?.detail === 'string' ? reply.detail : response.status === 413 ? 'That is too large for this server.' : `The server could not answer (HTTP ${response.status}).`;
+    throw Object.assign(new Error(detail), { status: response.status });
+  }
+  return reply;
+}
+
+function openStore() {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('voxlayer', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('workspace');
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+}
+
+let memoryWorkspace = null; // used when the browser blocks storage, such as some private windows
+
+async function readWorkspace() {
+  if (memoryWorkspace) return memoryWorkspace;
+  try {
+    const store = await openStore();
+    return await new Promise((resolve, reject) => {
+      const get = store.transaction('workspace').objectStore('workspace').get('current');
+      get.onsuccess = () => resolve(get.result || {});
+      get.onerror = () => reject(get.error);
+    }).finally(() => store.close());
+  } catch (error) {
+    return {};
+  }
+}
+
+async function writeWorkspace(workspace) {
+  try {
+    const store = await openStore();
+    await new Promise((resolve, reject) => {
+      const transaction = store.transaction('workspace', 'readwrite');
+      transaction.objectStore('workspace').put(workspace, 'current');
+      transaction.oncomplete = resolve;
+      transaction.onerror = transaction.onabort = () => reject(transaction.error);
+    }).finally(() => store.close());
+    memoryWorkspace = null;
+  } catch (error) {
+    memoryWorkspace = workspace;
+  }
+}
+
+async function workspaceRequest(op, args) {
+  const workspace = await readWorkspace();
+  const body = { ...args, op, rev: workspace.rev || '' };
+  let reply = await fetchJson('/api/workspace', jsonPost(body));
+  if (reply.need_bundle) reply = await fetchJson('/api/workspace', jsonPost({ ...body, bundle: workspace.bundle }));
+  if (reply.bundle) await writeWorkspace({ rev: reply.rev, bundle: reply.bundle });
+  return reply.result;
+}
+
+// One request at a time, across tabs where possible, so two changes never start from the same version.
+let queue = Promise.resolve();
+function inTurn(task) {
+  if (navigator.locks) return navigator.locks.request('voxlayer-workspace', task);
+  const run = queue.then(task, task);
+  queue = run.catch(() => {});
+  return run;
+}
+
+async function api(op, args = {}) {
+  const config = await configPromise;
+  if (config.browser_workspace) return inTurn(() => workspaceRequest(op, args));
+  if (op === 'state') {
+    const [status, sources] = await Promise.all([fetchJson('/api/status'), fetchJson('/api/sources')]);
+    return { status, sources };
+  }
+  return fetchJson(...REST[op](args));
+}
+
+async function toBase64(file) {
+  const url = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('could not be read'));
+    reader.readAsDataURL(file);
+  });
+  return url.slice(url.indexOf(',') + 1);
+}
+
+async function uploadOne(file) {
+  const config = await configPromise;
+  if (!config.browser_workspace) {
+    const body = new FormData();
+    body.append('files', file);
+    return fetchJson('/api/upload', { method: 'POST', body });
+  }
+  const { bundle } = await readWorkspace();
+  const used = bundle ? JSON.stringify(bundle).length : 0;
+  if (used + file.size * 4 / 3 > config.workspace_limit) throw new Error(`there isn't room: about ${(Math.max(0, config.workspace_limit - used) * 0.75 / 1048576).toFixed(1)} MB is free`);
+  return api('upload', { filename: file.name, content: await toBase64(file) });
+}
+
+async function downloadFile(id) {
+  const file = await api('download', { source_id: id });
+  const bytes = Uint8Array.from(atob(file.content), (character) => character.charCodeAt(0));
+  const blob = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'))).blob();
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = file.filename;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+}
+
+// Download links work as they are when the server keeps the files.
+document.addEventListener('click', async (event) => {
+  const link = event.target.closest('a[href^="/api/sources/"]');
+  if (!link) return;
+  const id = Number(link.getAttribute('href').split('/')[3]);
+  event.preventDefault();
+  try {
+    if ((await configPromise).browser_workspace) await downloadFile(id);
+    else window.location.href = link.href;
+  } catch (error) {
+    syncStatus.textContent = error.message;
+  }
+});
+
+configPromise.then((config) => {
+  if (!config.browser_workspace) return;
+  document.querySelector('#workspaceLabel').textContent = 'Private to this browser';
+  document.querySelector('#storageNote').textContent = 'Files are kept in this browser (about 3 MB in total) and sent to the server only to answer you. Clearing site data removes them. With Gemini on, matching rows are sent to Google.';
+}).catch(() => {});
+
 
 function renderScope() {
   scopeBar.hidden = !scope;
@@ -63,9 +215,7 @@ function closePreview() {
 async function openPreview(id) {
   const request = previewRequest += 1;
   try {
-    const response = await fetch(`/api/sources/${id}/preview`);
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.detail || 'Could not open the preview');
+    const result = await api('preview', { source_id: id });
     if (request !== previewRequest) return false;
     previewData = result;
     previewSheet = 0;
@@ -84,16 +234,8 @@ async function selectFile(id) {
 }
 
 async function refreshStatus() {
-  const [statusResponse, sourcesResponse] = await Promise.all([fetch('/api/status'), fetch('/api/sources')]);
-  if (!statusResponse.ok || !sourcesResponse.ok) throw new Error('Could not reach the VoxLayer server');
-  const status = await statusResponse.json();
-  const sources = await sourcesResponse.json();
+  const { status, sources } = await api('state');
   const ids = sources.map((source) => source.id);
-  maxUploadBytes = status.max_upload_bytes || Infinity;
-  if (status.temporary_storage) {
-    document.querySelector('#workspaceLabel').textContent = 'Shared demo';
-    document.querySelector('#storageNote').textContent = `Public demo: files up to ${Math.floor(maxUploadBytes / 1048576)} MB are stored temporarily, can be seen and edited by other visitors, and may disappear at any time. With Gemini on, matching rows are sent to Google.`;
-  }
   if (scope && !scope.ids.every((id) => ids.includes(id))) scope = null;
   if (previewData && !ids.includes(previewData.id)) closePreview();
   rowCount.textContent = number(status.rows);
@@ -114,21 +256,11 @@ async function uploadFiles(files) {
     // One request per file, so several files together don't exceed the host's request limit.
     const result = { uploaded: [], skipped: [], errors: [] };
     for (const file of [...files]) {
-      const reject = (error) => result.errors.push({ filename: file.name, error });
-      if (file.size > maxUploadBytes) {
-        reject(`larger than ${Math.floor(maxUploadBytes / 1048576)} MB`);
-        continue;
-      }
-      const body = new FormData();
-      body.append('files', file);
       try {
-        const response = await fetch('/api/upload', { method: 'POST', body });
-        const reply = await response.json().catch(() => null); // hosts can answer with a plain-text error page
-        if (response.ok && reply) ['uploaded', 'skipped', 'errors'].forEach((key) => result[key].push(...(reply[key] || [])));
-        else if (typeof reply?.detail === 'string') reject(reply.detail.replace(`${file.name}: `, ''));
-        else reject(response.status === 413 ? 'too large for this server' : `upload failed (HTTP ${response.status})`);
+        const reply = await uploadOne(file);
+        ['uploaded', 'skipped', 'errors'].forEach((key) => result[key].push(...(reply[key] || [])));
       } catch (error) {
-        reject('could not reach the server');
+        result.errors.push({ filename: file.name, error: error.message.replace(`${file.name}: `, '') });
       }
     }
     await refreshStatus();
@@ -162,8 +294,7 @@ sourceList.addEventListener('click', async (event) => {
   }
   button.disabled = true;
   try {
-    const response = await fetch(`/api/sources/${button.dataset.remove}`, { method: 'DELETE' });
-    if (!response.ok && response.status !== 404) throw new Error('Could not remove that file');
+    await api('remove', { source_id: Number(button.dataset.remove) }).catch((error) => { if (error.status !== 404) throw error; });
     await refreshStatus();
   } catch (error) {
     syncStatus.textContent = error.message;
@@ -176,9 +307,7 @@ async function loadDemoFiles() {
   loadDemoButton.textContent = 'Loading demo files…';
   syncStatus.textContent = 'Loading demo data…';
   try {
-    const response = await fetch('/api/demo', { method: 'POST' });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.detail || 'Could not load demo data');
+    const result = await api('demo');
     await refreshStatus();
     const demoSales = result.source_ids.length ? Math.min(...result.source_ids) : null;
     if (demoSales) await openPreview(demoSales);
@@ -251,7 +380,7 @@ function renderAnswer(result, assistantMessage) {
   const summary = result.summary || result.answer;
   const differs = summary !== result.answer;
   const summaryLabel = result.ai_used ? 'AI summary' : 'Answer · calculated from your files';
-  const aiNotice = result.ai_error ? `<div class="ai-warning">Gemini API unavailable: ${escapeHtml(result.ai_error)}</div>` : (!result.ai_enabled ? '<div class="ai-warning">Add <code>GEMINI_API_KEY</code> to enable Gemini answers and summaries.</div>' : '');
+  const aiNotice = result.ai_error ? `<div class="ai-warning">Gemini API unavailable: ${escapeHtml(result.ai_error)}</div>` : (!result.ai_enabled ? '<div class="ai-warning">This answer was calculated without AI. Optional: the site owner can set <code>GEMINI_API_KEY</code> on the server for Gemini summaries.</div>' : '');
   assistantMessage.innerHTML = `<div class="answer-meta"><span class="spark">✦</span><span>VoxLayer answer</span><span>·</span><span>${escapeHtml(result.latency_ms)} ms</span></div><div class="summary-card"><div class="summary-label">${summaryLabel}</div><p>${escapeHtml(summary)}</p></div>${aiNotice}${differs ? `<div class="grounded-answer"><div class="summary-label">Grounded answer</div><p class="answer-copy">${escapeHtml(result.answer)}</p></div>` : ''}${table}${sourceDetails ? `<div class="sources-used"><div class="summary-label">Sources used</div>${sourceDetails}</div>` : ''}<div class="answer-footer">${sources}<span class="mode">${escapeHtml(result.mode)}</span></div>`;
   scrollConversation();
 }
@@ -259,7 +388,7 @@ function renderAnswer(result, assistantMessage) {
 // An edit waiting for "confirm" or "cancel".
 let pendingEdit = null;
 
-function renderEdit(result, message) {
+function renderEdit(result, message, asked) {
   closePendingEdit('Replaced by a newer request.');
   const edit = result.edit;
   const rowsOf = (items) => items.map((item) => `<tr><td>${escapeHtml(item.row)}</td><td>${escapeHtml(String(item.column).replaceAll('_', ' '))}</td><td class="edit-old">${escapeHtml(item.old) || '(blank)'}</td><td class="edit-new">${escapeHtml(item.new) || '(blank)'}</td></tr>`).join('');
@@ -268,7 +397,7 @@ function renderEdit(result, message) {
   const effects = edit.effects.length ? `<div class="summary-label edit-gap">Formulas will also update</div>${tableOf(edit.effects)}${edit.effect_count > edit.effects.length ? `<p class="edit-note">…and ${number(edit.effect_count - edit.effects.length)} more.</p>` : ''}` : '';
   const notes = edit.notes.map((note) => `<div class="ai-warning edit-gap">${escapeHtml(note)}</div>`).join('');
   message.innerHTML = `<div class="summary-card"><div class="summary-label">Check this change · not saved yet</div><p>${escapeHtml(edit.title)}</p></div>${edit.changes.length ? tableOf(edit.changes) : ''}${more}${effects}${notes}<div class="edit-actions"><button type="button" class="edit-confirm">Confirm and save</button><button type="button" class="edit-cancel">Cancel</button><span>${escapeHtml(edit.filename)}${edit.sheet ? ` → ${escapeHtml(edit.sheet)}` : ''} · or say “confirm” / “cancel”</span></div>`;
-  pendingEdit = { edit, message };
+  pendingEdit = { edit, message, asked };
   message.querySelector('.edit-confirm').addEventListener('click', () => confirmEdit());
   message.querySelector('.edit-cancel').addEventListener('click', () => closePendingEdit('Cancelled. Nothing was changed.'));
   scrollConversation();
@@ -283,14 +412,12 @@ function closePendingEdit(text) {
 
 async function confirmEdit() {
   if (!pendingEdit) return;
-  const { edit, message } = pendingEdit;
+  const { edit, message, asked } = pendingEdit;
   pendingEdit = null;
   const actions = message.querySelector('.edit-actions');
   actions.textContent = 'Saving…';
   try {
-    const response = await fetch('/api/edits/apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: edit.token }) });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.detail || 'Could not save that change');
+    const result = await api('apply', { token: edit.token, fingerprint: edit.fingerprint, ...asked });
     message.querySelector('.summary-label').textContent = 'Saved';
     actions.innerHTML = `<b>✓ Saved</b><a href="/api/sources/${Number(result.source_id)}/download">Download file</a>${edit.changes.length ? '<span>Say “undo” to reverse it</span>' : ''}`;
     await refreshStatus();
@@ -333,10 +460,10 @@ form.addEventListener('submit', async (event) => {
   const assistantMessage = addMessage('assistant', '<div class="loading"><i></i> Searching indexed business data…</div>');
   input.value = '';
   try {
-    const response = await fetch('/api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, source_ids: scope ? scope.ids : null }) });
-    const result = await response.json();
-    if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Please ask a question between 2 and 1,000 characters.');
-    if (result.edit) renderEdit(result, assistantMessage);
+    const asked = { question, source_ids: scope ? scope.ids : null };
+    if (question.length < 2 || question.length > 1000) throw new Error('Please ask a question between 2 and 1,000 characters.');
+    const result = await api('ask', asked);
+    if (result.edit) renderEdit(result, assistantMessage, asked);
     else if (result.mode === 'edit not made') assistantMessage.innerHTML = `<div class="summary-card"><div class="summary-label">No change made</div><p>${escapeHtml(result.answer)}</p></div>`;
     else renderAnswer(result, assistantMessage);
     scrollConversation();

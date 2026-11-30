@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import http.client
 import json
 import logging
 import os
 import secrets
+import shutil
 import sqlite3
 import tempfile
 import threading
 import time
 import uuid
+import zlib
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -20,7 +25,7 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import APIRouter, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -47,15 +52,30 @@ def load_env_file(path: Path) -> None:
 
 load_env_file(ROOT / ".env")
 
-# On Vercel only the temp folder is writable. Each instance has its own, and it is lost when the instance stops.
+# On Vercel only the temp folder is writable, each instance has its own, and it is lost when the instance stops.
+# There each browser keeps its own files and sends them when needed: see "browser workspaces" below.
 ON_VERCEL = bool(os.getenv("VERCEL"))
 DATA_DIR = Path(os.getenv("VOXLAYER_DATA_DIR") or (Path(tempfile.gettempdir()) / "voxlayer" if ON_VERCEL else ROOT / "data"))
 UPLOAD_DIR = DATA_DIR / "uploads"
 DB_PATH = DATA_DIR / "voxlayer.db"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-# Vercel rejects request bodies over 4.5 MB before they reach this app; leave room for the form encoding.
-UPLOAD_LIMIT = 4 * 1024 * 1024 if ON_VERCEL else MAX_FILE_BYTES
+# Vercel rejects requests and responses over 4.5 MB; a whole packed workspace has to fit in one.
+WORKSPACE_LIMIT = 4 * 1024 * 1024
+
+# The folder the current request works in; None means the shared DATA_DIR.
+_folder: ContextVar[Path | None] = ContextVar("folder", default=None)
+
+
+def upload_dir() -> Path:
+    folder = _folder.get()
+    return folder / "uploads" if folder else UPLOAD_DIR
+
+
+def db_path() -> Path:
+    folder = _folder.get()
+    return folder / "voxlayer.db" if folder else DB_PATH
+
 
 # Bump when parsing changes: stored uploads are then re-indexed on startup.
 PARSER_VERSION = 2
@@ -74,7 +94,7 @@ app = FastAPI(title="VoxLayer Prototype", version="0.2.0")
 @contextmanager
 def db() -> Iterator[sqlite3.Connection]:
     """One transaction: commits on success, rolls back on error, always closes."""
-    connection = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
+    connection = sqlite3.connect(db_path(), timeout=15, isolation_level=None)
     try:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA journal_mode=WAL")
@@ -114,9 +134,6 @@ def init_db() -> None:
                 sheet_name TEXT NOT NULL, table_name TEXT NOT NULL UNIQUE,
                 columns_json TEXT NOT NULL, row_count INTEGER NOT NULL DEFAULT 0)"""
         )
-        if ON_VERCEL and not connection.execute("SELECT 1 FROM sqlite_sequence WHERE name = 'sources'").fetchone():
-            # Start ids at a random point, so an id from another instance is "not found" rather than someone else's file.
-            connection.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('sources', ?)", (secrets.randbelow(2**48),))
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(sources)")}
         if "content_hash" not in columns:
             connection.execute("ALTER TABLE sources ADD COLUMN content_hash TEXT")
@@ -188,7 +205,7 @@ def migrate_sources() -> None:
             "SELECT * FROM sources WHERE content_hash IS NULL OR parser_version < ?", (PARSER_VERSION,)
         ).fetchall()
         for source in stale:
-            path = UPLOAD_DIR / source["stored_name"]
+            path = upload_dir() / source["stored_name"]
             if not path.is_file():
                 connection.execute("UPDATE sources SET parser_version = ?, content_hash = ? WHERE id = ?",
                                    (PARSER_VERSION, f"missing-{source['id']}", source["id"]))
@@ -219,7 +236,7 @@ def ingest_file(filename: str, content: bytes) -> dict[str, Any]:
     digest = hashlib.sha256(content).hexdigest()
     parsed = parse_file(filename, content)
     stored_name = f"{uuid.uuid4().hex}_{safe_identifier(Path(filename).stem, 'upload')[:80]}{Path(filename).suffix.lower()}"
-    stored_path = UPLOAD_DIR / stored_name
+    stored_path = upload_dir() / stored_name
     try:
         with db() as connection:
             connection.execute("UPDATE sources SET id = id WHERE 0")
@@ -271,7 +288,7 @@ def delete_source(source_id: int) -> bool:
             clear_index(connection, copy["id"])
             connection.execute("DELETE FROM sources WHERE id = ?", (copy["id"],))
     for name in stored:
-        (UPLOAD_DIR / Path(name).name).unlink(missing_ok=True)
+        (upload_dir() / Path(name).name).unlink(missing_ok=True)
     return True
 
 
@@ -322,7 +339,7 @@ def get_sheets() -> list[sqlite3.Row]:
 
 
 @lru_cache(maxsize=64)
-def _load_table(sheet_id: int, source_id: int, uploaded_at: str, table_name: str, columns_json: str, filename: str, sheet_name: str) -> engine.Table:
+def _load_table(database: str, sheet_id: int, source_id: int, uploaded_at: str, table_name: str, columns_json: str, filename: str, sheet_name: str) -> engine.Table:
     headers = json.loads(columns_json)
     with db() as connection:
         rows = connection.execute(f"SELECT * FROM {qident(table_name)}").fetchall()
@@ -337,7 +354,7 @@ def load_tables(source_ids: list[int] | None = None) -> list[engine.Table]:
         if source_ids and s["source_id"] not in source_ids:
             continue
         try:
-            tables.append(_load_table(s["id"], s["source_id"], s["uploaded_at"], s["table_name"], s["columns_json"], s["filename"], s["sheet_name"]))
+            tables.append(_load_table(str(db_path()), s["id"], s["source_id"], s["uploaded_at"], s["table_name"], s["columns_json"], s["filename"], s["sheet_name"]))
         except (sqlite3.Error, IndexError):
             log.exception("Skipping unreadable sheet %s", s["sheet_name"])
     return tables
@@ -579,13 +596,19 @@ def _side_effects(before: list, after: list, proposal: edit_commands.Proposal) -
     return effects
 
 
+def _fingerprint(source: sqlite3.Row, title: str, changes: list, effects: list) -> str:
+    """Identifies exactly what a preview showed, so another instance can check it is saving the same thing."""
+    shown = json.dumps([source["id"], source["content_hash"], title, changes, effects], default=str)
+    return hashlib.sha256(shown.encode()).hexdigest()
+
+
 def propose_edit(question: str, source_ids: list[int] | None) -> dict[str, Any]:
     """Work out an edit and show it. Nothing is saved until apply_pending() is called."""
     if edit_commands.POLITE.sub("", question.strip()).lower().startswith("undo"):
         return propose_undo(source_ids)
     proposal = edit_commands.propose(question, load_tables(source_ids))
     source = _source_row(proposal.table.source_id)
-    path = UPLOAD_DIR / source["stored_name"]
+    path = upload_dir() / source["stored_name"]
     if not path.is_file():
         raise EditError("The original file is missing, so it can't be edited. Upload it again.")
     content = path.read_bytes()
@@ -603,6 +626,7 @@ def propose_edit(question: str, source_ids: list[int] | None) -> dict[str, Any]:
         "kind": "edit", "source_id": source["id"], "hash": source["content_hash"], "content": new_content, "title": proposal.title,
     })
     return {
+        "fingerprint": _fingerprint(source, proposal.title, proposal.changes, effects),
         "token": token, "source_id": source["id"], "filename": source["filename"], "sheet": proposal.table.sheet_name,
         "title": proposal.title, "changes": proposal.changes[:50], "change_count": len(proposal.changes),
         "effects": effects[:20], "effect_count": len(effects), "notes": proposal.notes + warnings,
@@ -617,7 +641,8 @@ def propose_undo(source_ids: list[int] | None) -> dict[str, Any]:
         raise EditError("There are no edits to undo.")
     source = _source_row(row["source_id"])
     token = _remember({"kind": "undo", "source_id": source["id"], "hash": source["content_hash"], "edit_id": row["id"], "title": f"Undo: {row['summary']}"})
-    return {"token": token, "source_id": source["id"], "filename": source["filename"], "sheet": "", "title": f"Undo: {row['summary']}",
+    return {"fingerprint": _fingerprint(source, row["summary"], [row["before_hash"]], []),
+            "token": token, "source_id": source["id"], "filename": source["filename"], "sheet": "", "title": f"Undo: {row['summary']}",
             "changes": [], "change_count": 0, "effects": [], "effect_count": 0, "notes": []}
 
 
@@ -639,14 +664,14 @@ def apply_pending(token: str) -> dict[str, Any]:
                 if edit is None or edit["after_hash"] != source["content_hash"]:
                     raise EditError("That edit can no longer be undone.")
                 stored, digest = edit["before_stored"], edit["before_hash"]
-                content = (UPLOAD_DIR / stored).read_bytes()
+                content = (upload_dir() / stored).read_bytes()
             else:
                 content = item["content"]
                 digest = hashlib.sha256(content).hexdigest()
                 stored = f"{uuid.uuid4().hex}_{safe_identifier(Path(source['filename']).stem, 'upload')[:80]}{Path(source['filename']).suffix.lower()}"
             parsed = parse_file(source["filename"], content)
             if item["kind"] == "edit":
-                written = UPLOAD_DIR / stored
+                written = upload_dir() / stored
                 written.write_bytes(content)
             with db() as connection:
                 # Only succeeds if no other window or process edited the file in the meantime.
@@ -679,7 +704,7 @@ def download_info(source_id: int) -> tuple[Path, str]:
     source = _source_row(source_id)
     name = Path(source["filename"])
     edited = source["origin_hash"] != source["content_hash"]
-    path = UPLOAD_DIR / source["stored_name"]
+    path = upload_dir() / source["stored_name"]
     if not path.is_file():
         raise EditError("The stored file is missing.")
     return path, f"{name.stem}_edited{name.suffix}" if edited else name.name
@@ -697,7 +722,16 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/api/status")
+@app.get("/api/config")
+def config() -> dict[str, Any]:
+    return {"browser_workspace": ON_VERCEL, "workspace_limit": WORKSPACE_LIMIT}
+
+
+# Routes for the shared data folder. Not offered on Vercel, where that folder does not last.
+shared = APIRouter()
+
+
+@shared.get("/api/status")
 def status() -> dict[str, Any]:
     active = list_sources()
     return {
@@ -706,17 +740,15 @@ def status() -> dict[str, Any]:
         "sheets": sum(s["sheet_count"] for s in active),
         "ai_enabled": ai_enabled(),
         "ai_provider": "Gemini",
-        "max_upload_bytes": UPLOAD_LIMIT,
-        "temporary_storage": ON_VERCEL,
     }
 
 
-@app.get("/api/sources")
+@shared.get("/api/sources")
 def sources() -> list[dict[str, Any]]:
     return list_sources()
 
 
-@app.delete("/api/sources/{source_id}")
+@shared.delete("/api/sources/{source_id}")
 def remove_source(source_id: int) -> dict[str, Any]:
     if not delete_source(source_id):
         raise HTTPException(status_code=404, detail="That file is no longer indexed.")
@@ -727,7 +759,7 @@ class ApplyRequest(BaseModel):
     token: str = Field(min_length=10, max_length=100)
 
 
-@app.post("/api/edits/apply")
+@shared.post("/api/edits/apply")
 def apply_edit_request(request: ApplyRequest) -> dict[str, Any]:
     try:
         return apply_pending(request.token)
@@ -735,7 +767,7 @@ def apply_edit_request(request: ApplyRequest) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@app.get("/api/sources/{source_id}/download")
+@shared.get("/api/sources/{source_id}/download")
 def download(source_id: int) -> FileResponse:
     try:
         path, name = download_info(source_id)
@@ -744,7 +776,7 @@ def download(source_id: int) -> FileResponse:
     return FileResponse(path, filename=name, media_type="application/octet-stream", headers={"X-Content-Type-Options": "nosniff"})
 
 
-@app.get("/api/sources/{source_id}/preview")
+@shared.get("/api/sources/{source_id}/preview")
 def preview(source_id: int) -> dict[str, Any]:
     result = preview_source(source_id)
     if result is None:
@@ -752,7 +784,7 @@ def preview(source_id: int) -> dict[str, Any]:
     return result
 
 
-@app.post("/api/upload")
+@shared.post("/api/upload")
 def upload(files: list[UploadFile] = File(...)) -> dict[str, Any]:
     uploaded, skipped, errors = [], [], []
     for item in files:
@@ -770,18 +802,266 @@ def upload(files: list[UploadFile] = File(...)) -> dict[str, Any]:
     return {"uploaded": uploaded, "skipped": skipped, "errors": errors}
 
 
-@app.post("/api/demo")
+@shared.post("/api/demo")
 def load_demo() -> dict[str, Any]:
     loaded = load_demo_data()
     return {"loaded": loaded, "source_ids": demo_source_ids(), "message": "Demo data is ready."}
 
 
-@app.post("/api/ask")
+@shared.post("/api/ask")
 def ask(request: AskRequest) -> dict[str, Any]:
     question = request.question.strip()
     if len(question) < 2:
         raise HTTPException(status_code=400, detail="Please type a question.")
     return answer_query(question, request.source_ids)
+
+
+if not ON_VERCEL:
+    app.include_router(shared)
+
+
+# --------------------------------------------------------------------------- browser workspaces
+#
+# The browser stores its workspace as a bundle and names the version it holds with a random `rev`. If this
+# instance has that version it is used; otherwise the browser is asked for the bundle and it is rebuilt here.
+# Every change returns a new bundle and rev, so any instance can serve any request. Bundles hold only original
+# files, which are parsed again: nothing in them is trusted as a path or as a database.
+
+MAX_WORKSPACES = 20
+MAX_BUNDLE_BYTES = 60 * 1024 * 1024  # after decompression
+
+
+class Workspace:
+    def __init__(self) -> None:
+        self.folder = Path(tempfile.mkdtemp(prefix="workspace_", dir=DATA_DIR))
+        (self.folder / "uploads").mkdir()
+
+
+_workspaces: dict[str, Workspace] = {}  # by rev, least recently used first
+_workspaces_lock = threading.Lock()
+
+
+def pack_workspace() -> dict[str, Any]:
+    with db() as connection:
+        rows = connection.execute("SELECT * FROM sources ORDER BY id").fetchall()
+        edits = connection.execute("SELECT * FROM edits WHERE undone = 0 ORDER BY id DESC").fetchall()
+    files: dict[str, str] = {}
+    size = unpacked = 0
+
+    def add(digest: str, stored: str) -> bool:
+        nonlocal size, unpacked
+        if digest not in files:
+            content = (upload_dir() / Path(stored).name).read_bytes()
+            data = base64.b64encode(zlib.compress(content, 9)).decode()
+            # Leave room for the rest of the message; a bundle must never be too big to unpack again.
+            if size + len(data) > WORKSPACE_LIMIT - 100_000 or unpacked + len(content) > MAX_BUNDLE_BYTES:
+                return False
+            files[digest] = data
+            size += len(data)
+            unpacked += len(content)
+        return True
+
+    for row in rows:
+        if not add(row["content_hash"], row["stored_name"]) or len(rows) > 200:
+            raise EditError("Your workspace is full, so nothing was changed. Remove a file or use a smaller one.")
+    kept = []
+    for edit in edits:  # newest first: undo history is cut where it no longer fits
+        if len(kept) >= 50 or not add(edit["before_hash"], edit["before_stored"]):
+            break
+        kept.append({k: edit[k] for k in ("source_id", "summary", "before_hash", "after_hash", "created_at")})
+    return {
+        "sources": [{k: row[k] for k in ("id", "filename", "uploaded_at", "content_hash", "origin_hash")} for row in rows],
+        "edits": kept[::-1],
+        "files": files,
+    }
+
+
+class BundleSource(BaseModel):
+    id: int = Field(ge=1, lt=2**53)
+    filename: str = Field(min_length=1, max_length=300)
+    uploaded_at: str = Field(max_length=50)
+    content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    origin_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class BundleEdit(BaseModel):
+    source_id: int
+    summary: str = Field(max_length=2000)
+    before_hash: str
+    after_hash: str
+    created_at: str = Field(max_length=50)
+
+
+class Bundle(BaseModel):
+    sources: list[BundleSource] = Field(max_length=200)
+    edits: list[BundleEdit] = Field(max_length=50)
+    files: dict[str, str] = Field(max_length=300)
+
+
+def unpack_workspace(bundle: Bundle) -> None:
+    """Rebuild the (empty) current folder from a bundle. Raises ValueError if it is damaged."""
+    contents: dict[str, bytes] = {}
+    left = MAX_BUNDLE_BYTES
+    for digest, data in bundle.files.items():
+        try:
+            unzip = zlib.decompressobj()
+            content = unzip.decompress(base64.b64decode(data, validate=True), left + 1)
+        except (binascii.Error, zlib.error) as exc:
+            raise ValueError("The saved workspace is damaged.") from exc
+        left -= len(content)
+        if left < 0 or not unzip.eof or hashlib.sha256(content).hexdigest() != digest:
+            raise ValueError("The saved workspace is damaged.")
+        contents[digest] = content
+    stored: dict[tuple[int, str], str] = {}
+    names = {source.id: Path(source.filename.replace("\\", "/")).name or "upload" for source in bundle.sources}
+
+    def store(source_id: int, digest: str) -> str:
+        if source_id not in names or digest not in contents:
+            raise ValueError("The saved workspace is damaged.")
+        if (source_id, digest) not in stored:
+            name = f"{uuid.uuid4().hex}{Path(names[source_id]).suffix.lower()[:6]}"
+            (upload_dir() / name).write_bytes(contents[digest])
+            stored[source_id, digest] = name
+        return stored[source_id, digest]
+
+    init_db()
+    with db() as connection:
+        for source in bundle.sources:
+            content = contents.get(source.content_hash, b"")
+            parsed = parse_file(names[source.id], content)
+            connection.execute(
+                "INSERT INTO sources(id, filename, stored_name, uploaded_at, size_bytes, content_hash, origin_hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (source.id, names[source.id], store(source.id, source.content_hash), source.uploaded_at, len(content),
+                 source.content_hash, source.origin_hash),
+            )
+            write_index(connection, source.id, names[source.id], parsed)
+        if not bundle.sources:
+            # Start ids at a random point so a stale id from an earlier workspace is never mistaken for another file.
+            connection.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('sources', ?)", (secrets.randbelow(2**48),))
+        for edit in bundle.edits:
+            # Undo only reads the version before an edit, so that is the only one rebuilt.
+            before = store(edit.source_id, edit.before_hash)
+            connection.execute(
+                "INSERT INTO edits(source_id, summary, before_stored, before_hash, after_stored, after_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (edit.source_id, edit.summary, before, edit.before_hash, before, edit.after_hash, edit.created_at),
+            )
+
+
+class WorkspaceRequest(BaseModel):
+    rev: str = Field(default="", max_length=100)
+    bundle: Bundle | None = None
+    op: str = Field(max_length=20)
+    source_id: int = 0
+    question: str = Field(default="", max_length=1000)
+    source_ids: list[int] | None = Field(default=None, max_length=200)
+    fingerprint: str = Field(default="", max_length=100)
+    filename: str = Field(default="", max_length=300)
+    content: str = ""
+
+
+CHANGES = {"upload", "demo", "remove", "apply"}
+
+
+def _run(request: WorkspaceRequest) -> Any:
+    op = request.op
+    if op == "state":
+        return {"status": status(), "sources": list_sources()}
+    if op == "preview":
+        return preview(request.source_id)
+    if op == "remove":
+        return remove_source(request.source_id)
+    if op == "demo":
+        return load_demo()
+    if op == "ask":
+        question = request.question.strip()
+        if len(question) < 2:
+            raise HTTPException(status_code=400, detail="Please type a question.")
+        return answer_query(question, request.source_ids)
+    if op == "download":
+        path, name = download_info(request.source_id)
+        return {"filename": name, "content": base64.b64encode(zlib.compress(path.read_bytes(), 9)).decode()}
+    if op == "upload":
+        content = base64.b64decode(request.content, validate=True)
+        if not content:
+            raise ValueError("The file is empty.")
+        result = ingest_file(request.filename, content)
+        return {"uploaded": [] if result["duplicate"] else [result], "skipped": [result] if result["duplicate"] else [], "errors": []}
+    if op == "apply":
+        edit = propose_edit(request.question, request.source_ids)
+        if not secrets.compare_digest(edit["fingerprint"].encode(), request.fingerprint.encode()):
+            raise EditError("The file changed since this preview. Please ask for the edit again.")
+        return apply_pending(edit["token"])
+    raise HTTPException(status_code=404, detail="Unknown request.")
+
+
+def _discard(workspace: Workspace) -> None:
+    shutil.rmtree(workspace.folder, ignore_errors=True)
+
+
+def _take(request: WorkspaceRequest) -> Workspace | None:
+    """Claim the workspace this request needs. None: the browser has to send its bundle."""
+    with _workspaces_lock:
+        found = _workspaces.pop(request.rev, None) if request.rev else None
+    if found:
+        return found  # nobody else can see it until it is put back
+    if request.rev and request.bundle is None:
+        return None
+    workspace = Workspace()
+    try:
+        token = _folder.set(workspace.folder)
+        try:
+            unpack_workspace(request.bundle or Bundle(sources=[], edits=[], files={}))
+        finally:
+            _folder.reset(token)
+    except BaseException:
+        _discard(workspace)
+        raise
+    return workspace
+
+
+@app.post("/api/workspace")
+def workspace_request(request: WorkspaceRequest) -> dict[str, Any]:
+    """One request against the caller's own workspace."""
+    if not ON_VERCEL:
+        raise HTTPException(status_code=404, detail="Not found")
+    try:
+        workspace = _take(request)
+    except (ValueError, sqlite3.Error) as exc:
+        log.warning("Could not rebuild a workspace: %s", exc)
+        raise HTTPException(status_code=422, detail="Your saved workspace could not be opened. Clear this site's data in your browser to start again.") from exc
+    if workspace is None:
+        return {"need_bundle": True}
+    rev = request.rev or secrets.token_urlsafe(24)
+    keep = False
+    token = _folder.set(workspace.folder)
+    try:
+        result = _run(request)
+        reply: dict[str, Any] = {"result": result, "rev": rev}
+        if request.op in CHANGES:
+            rev = reply["rev"] = secrets.token_urlsafe(24)
+            reply["bundle"] = pack_workspace()
+        keep = True
+        return reply
+    except HTTPException:
+        keep = request.op not in CHANGES
+        raise
+    except ValueError as exc:  # includes EditError; a half-made change is dropped with the folder
+        keep = request.op not in CHANGES
+        raise HTTPException(status_code=409 if isinstance(exc, EditError) else 400, detail=str(exc)) from exc
+    finally:
+        _folder.reset(token)
+        evicted = []
+        with _workspaces_lock:
+            if keep and (request.rev or request.op in CHANGES):
+                old = _workspaces.pop(rev, None)
+                evicted += [old] if old else []
+                _workspaces[rev] = workspace
+                while len(_workspaces) > MAX_WORKSPACES:
+                    evicted.append(_workspaces.pop(next(iter(_workspaces))))
+            else:
+                evicted.append(workspace)
+        for item in evicted:
+            _discard(item)
 
 
 # Only these files are public. Never mount the project folder: it holds .env and the database.

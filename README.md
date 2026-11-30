@@ -170,6 +170,8 @@ curl -X POST http://127.0.0.1:8000/api/ask \
 
 Add `"source_ids": [1, 2]` to limit the question to specific files. Interactive API docs are at `/docs`.
 
+On Vercel, the file endpoints are replaced by `POST /api/workspace`.
+
 ## Tests
 
 ```bash
@@ -184,17 +186,17 @@ The tests use a temporary data folder and never call Gemini.
 
 **Render:** create a Blueprint from this repository. `render.yaml` runs the Streamlit app. To use Gemini, add `GEMINI_API_KEY` as an environment variable.
 
-**Vercel:** import this repository and deploy; no settings are needed. `vercel.json` selects the FastAPI web app and `pyproject.toml` lists its dependencies (the Streamlit app is too large for Vercel). To use Gemini, add `GEMINI_API_KEY` as an environment variable and redeploy. Files are limited to 4 MB each. Storage on Vercel is temporary and separate for each running instance, so **uploads and edits can disappear at any time**: use it as a demo, and run the app locally or on a server with a disk for real work.
+**Vercel:** import this repository and deploy; no settings are needed. `vercel.json` selects the FastAPI web app and `pyproject.toml` lists its dependencies (the Streamlit app is too large for Vercel). Vercel doesn't ask for a Gemini key: add `GEMINI_API_KEY` under **Settings → Environment Variables**, then redeploy. Vercel has no lasting disk, so each visitor's files and edits are kept in their own browser and sent to the server with a request when needed. A workspace holds about 3 MB, isn't shared between browsers, and is removed if site data is cleared.
 
 On other hosts, uploads are kept on local disk, so without persistent storage they can be lost when a hosted app restarts.
 
 ## Privacy and security
 
-- Uploads and the database stay in `data/` on the machine running the app (on Vercel, in its temporary folder). `data/` and `.env` are ignored by Git.
+- Uploads and the database stay in `data/` on the machine running the app (on Vercel, in each visitor's browser, with temporary copies on the server while it answers). `data/` and `.env` are ignored by Git.
 - With Gemini on, questions and the relevant rows or results are sent to Google.
 - Browser speech recognition may send audio to the browser vendor.
 - The web server only exposes a fixed list of public files. Don't serve this folder with `python3 -m http.server`, which would expose `.env` and the database.
-- There are no user accounts. **Everyone who can open a deployment shares the same files and can edit or delete them**, so don't upload confidential data to a public one.
+- There are no user accounts. Except on Vercel, **everyone who can open a deployment shares the same files and can edit or delete them**, so don't upload confidential data to a public one.
 
 ## Limitations and roadmap
 

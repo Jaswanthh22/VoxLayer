@@ -1,4 +1,5 @@
 """Run with: python3 -m unittest -v   (uses a temporary data folder, never calls Gemini)"""
+import base64
 import http.client
 import io
 import json
@@ -6,6 +7,7 @@ import os
 import tempfile
 import unittest
 import zipfile
+import zlib
 from datetime import date
 from types import SimpleNamespace
 from unittest import mock
@@ -440,6 +442,119 @@ class Editing(unittest.TestCase):
         for _ in range(3):
             server.apply_pending(self.edit("undo", [source])["token"])
         self.assertEqual(server.download_info(source)[0].read_bytes(), make_xlsx())
+
+
+class BrowserWorkspace(unittest.TestCase):
+    """Vercel mode: the browser holds the files and any instance can answer."""
+
+    def setUp(self):
+        patcher = mock.patch.object(server, "ON_VERCEL", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.new_instance)
+        self.rev, self.bundle, self.asked = "", None, 0
+
+    def new_instance(self):
+        for item in server._workspaces.values():
+            server._discard(item)
+        server._workspaces.clear()
+
+    def call(self, op, **args):
+        body = {"op": op, "rev": self.rev, **args}
+        reply = server.workspace_request(server.WorkspaceRequest(**body))
+        if reply.get("need_bundle"):
+            self.asked += 1
+            reply = server.workspace_request(server.WorkspaceRequest(**body, bundle=json.loads(json.dumps(self.bundle))))
+        if "bundle" in reply:
+            self.rev, self.bundle = reply["rev"], reply["bundle"]
+        return reply["result"]
+
+    def upload(self, name, content):
+        return self.call("upload", filename=name, content=base64.b64encode(content).decode())
+
+    def edit(self, question, ids=None):
+        edit = self.call("ask", question=question, source_ids=ids)["edit"]
+        self.new_instance()
+        return self.call("apply", question=question, source_ids=ids, fingerprint=edit["fingerprint"])
+
+    def stock(self, ids):
+        tables = self.call("preview", source_id=ids[1])["sheets"]
+        return next(r for r in tables[0]["rows"] if r[0] == "Desk Hub")[1]
+
+    def test_every_request_on_a_new_instance(self):
+        ids = self.call("demo")["source_ids"]
+        self.new_instance()
+        self.assertIn("555,000", self.call("ask", question="What is the total revenue?", source_ids=ids)["answer"])
+        self.new_instance()
+        ids = sorted(ids)
+        self.edit("change stock of Desk Hub to 50")
+        self.new_instance()
+        self.edit("increase stock of Desk Hub by 10")
+        self.new_instance()
+        self.assertEqual(self.stock(ids), "60")
+        self.edit("undo", [ids[1]])
+        self.new_instance()
+        self.assertEqual(self.stock(ids), "50")
+        self.edit("undo", [ids[1]])
+        self.new_instance()
+        self.assertEqual(self.stock(ids), "7")
+        self.assertEqual(sorted(s["id"] for s in self.call("state")["sources"]), ids)
+        self.edit("change stock of Desk Hub to 5")
+        self.new_instance()
+        self.call("remove", source_id=ids[1])
+        self.new_instance()
+        self.assertEqual(len(self.call("state")["sources"]), 2)
+        self.assertGreater(self.asked, 5)
+
+    def test_warm_instance_needs_no_bundle(self):
+        self.call("demo")
+        self.call("state")
+        self.call("ask", question="What is the total revenue?")
+        self.assertEqual(self.asked, 0)
+
+    def test_workspaces_are_separate(self):
+        self.upload("a.csv", b"Item,Stock\nA,1\n")
+        self.rev, self.bundle = "", None
+        self.assertEqual(self.call("state")["sources"], [])
+        before = len(server.list_sources())
+        self.call("demo")
+        self.assertEqual(len(server.list_sources()), before)  # the shared folder is not touched
+
+    def test_changed_preview_is_refused(self):
+        self.upload("a.csv", b"Item,Stock\nLamp,1\nDesk,2\n")
+        edit = self.call("ask", question="increase stock of Lamp by 1")["edit"]
+        self.edit("change stock of Lamp to 5")
+        with self.assertRaises(HTTPException) as caught:
+            self.call("apply", question="increase stock of Lamp by 1", fingerprint=edit["fingerprint"])
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(self.call("ask", question="total stock")["rows"][0]["value"], 7)
+
+    def test_full_workspace_keeps_the_old_one(self):
+        self.upload("a.csv", b"Item,Stock\nA,1\n")
+        noise = base64.b64encode(os.urandom(3_100_000))
+        with self.assertRaises(HTTPException):
+            self.upload("b.csv", b"Item,Note\n" + b"\n".join(b"x," + noise[i:i + 80] for i in range(0, len(noise), 80)))
+        self.assertEqual([s["filename"] for s in self.call("state")["sources"]], ["a.csv"])
+
+    def test_untrusted_bundles(self):
+        self.upload("a.csv", b"Item,Stock\nA,1\n")
+        good = self.bundle
+        for change in (
+            {"files": {}},
+            {"files": {k: base64.b64encode(zlib.compress(b"other")).decode() for k in good["files"]}},
+            {"files": {k: "!" for k in good["files"]}},
+            {"edits": [{"source_id": 1, "summary": "x", "before_hash": "../../etc/passwd", "after_hash": "", "created_at": ""}]},
+        ):
+            self.new_instance()
+            self.bundle = {**good, **change}
+            with self.assertRaises(HTTPException) as caught:
+                self.call("state")
+            self.assertEqual(caught.exception.status_code, 422)
+        self.new_instance()
+        self.bundle = {**good, "sources": [{**good["sources"][0], "filename": "../../../x/a.csv"}]}
+        self.assertEqual(self.call("state")["sources"][0]["filename"], "a.csv")
+        left = [f for f in os.listdir(server.DATA_DIR) if f.startswith("workspace_")]
+        self.assertEqual(len(left), len(server._workspaces))
 
 
 if __name__ == "__main__":
