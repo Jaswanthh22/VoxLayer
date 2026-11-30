@@ -15,6 +15,9 @@ os.environ["GEMINI_API_KEY"] = ""
 
 from fastapi import HTTPException
 
+import edit_commands
+import file_editor
+import formulas
 import parsing
 import query_engine as engine
 import server
@@ -125,6 +128,16 @@ class Questions(unittest.TestCase):
         }.items():
             with self.subTest(question):
                 self.assertIn(expected, ask(question) or "NO ANSWER")
+
+    def test_count_by_status_or_amount(self):
+        data = tables(l="Customer Name,Amount Paid,Credit Due,Status\nAna,10,0,Paid\nBo,5,5,Pending\nCy,0,9,Pending\n")
+        for question, expected in {"how many customers are paid": "1 distinct customer for Paid", "how many customers are pending": "2 distinct",
+                                   "how many customers have credit due": "2 distinct customers with credit due above 0",
+                                   "total amount paid": "is 15", "how many customers do we have": "3 distinct"}.items():
+            self.assertIn(expected, ask(question, data) or "NO ANSWER", question)
+        named = tables(customer_credit_ledger="Customer,Credit Due\nAna,0\nBo,5\n")
+        self.assertIn("2 distinct customers in", ask("how many customers in customer_credit_ledger", named))
+        self.assertIn("2 distinct customers with amount paid above 0", ask("how many customers have paid", tables(l="Customer,Amount Paid\nAna,10\nBo,5\nCy,0\n")))
 
     def test_joins_never_inflate_totals(self):
         data = tables(orders="Customer,Revenue\nA,10\nA,20\nB,5\n", targets="Customer,Credit\nA,100\nB,50\n")
@@ -250,6 +263,183 @@ class Server(unittest.TestCase):
     def test_gemini_success(self):
         result = self.gemini(lambda *a, **k: io.BytesIO(json.dumps({"candidates": [{"content": {"parts": [{"text": "hello"}]}}]}).encode()))
         self.assertEqual((result["summary"], result["ai_used"]), ("hello", True))
+
+
+def make_xlsx():
+    """Title row, formulas (plain, shared and volatile), a totals footer, a date column and a calc chain."""
+    ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+    def s(ref, text):
+        return f'<c r="{ref}" t="inlineStr"><is><t>{text}</t></is></c>'
+
+    rows = ['<row r="1">' + s("A1", "My ledger") + "</row>",
+            '<row r="3">' + "".join(s(c + "3", t) for c, t in zip("ABCDEF", ("Name", "Amount", "Paid", "Due", "Status", "Due Date"))) + "</row>"]
+    for r, (name, amount, paid) in enumerate((("Ana Rao", 100, 0), ("Bo Sen", 200, 50), ("Cy Das", 300, 300)), start=4):
+        due = amount - paid
+        shared = '<f t="shared" ref="D4:D6" si="0">B4-C4</f>' if r == 4 else '<f t="shared" si="0"/>'
+        status = "Paid" if due == 0 else "Pending"
+        rows.append(f'<row r="{r}">{s(f"A{r}", name)}<c r="B{r}" s="1"><v>{amount}</v></c><c r="C{r}"><v>{paid}</v></c><c r="D{r}">{shared}<v>{due}</v></c>'
+                    f'<c r="E{r}" t="str"><f>IF(D{r}&lt;=0,"Paid","Pending")</f><v>{status}</v></c><c r="F{r}" s="2"><v>46356</v></c></row>')
+    rows.append('<row r="7">' + s("A7", "TOTAL") + '<c r="B7"><f>SUM(B4:B6)</f><v>600</v></c><c r="D7"><f>SUM(D4:D6)</f><v>250</v></c></row>')
+    rows.append('<row r="8"><c r="B8"><f>COUNTIF(E4:E6,"Paid")</f><v>1</v></c></row>')
+    parts = {
+        "[Content_Types].xml": '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/>'
+                               '<Override PartName="/xl/calcChain.xml" ContentType="x"/></Types>',
+        "xl/workbook.xml": f'<workbook {ns} xmlns:r="{rel}"><sheets><sheet name="Book" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels": '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml" Type="x"/>'
+                                      '<Relationship Id="rId2" Target="calcChain.xml" Type="y"/></Relationships>',
+        "xl/styles.xml": f'<styleSheet {ns}><cellXfs><xf numFmtId="0"/><xf numFmtId="4"/><xf numFmtId="14"/></cellXfs></styleSheet>',
+        "xl/calcChain.xml": "<calcChain/>",
+        "xl/media/logo.png": "pretend image bytes",
+        "xl/worksheets/sheet1.xml": f'<worksheet {ns} xmlns:mc="http://x/mc" xmlns:x14="http://x/x14" mc:Ignorable="x14"><cols><col min="1" max="1" width="30"/></cols><sheetData>{"".join(rows)}</sheetData></worksheet>',
+    }
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        for name, text in parts.items():
+            z.writestr(name, text)
+    return out.getvalue()
+
+
+class Formulas(unittest.TestCase):
+    def run_formula(self, text, cells=None, offset=(0, 0)):
+        return formulas.evaluate(formulas.parse(text, offset), lambda a: (cells or {}).get(a))
+
+    def test_evaluation(self):
+        cells = {(1, 1): 2.0, (2, 1): 3.0, (3, 1): "x", (1, 2): "Paid", (2, 2): "due"}
+        for text, want in {"1+2*3": 7, "(1+2)*3": 9, "-2^2": 4, "2^3^2": 64, "10%": 0.1, '"a"&1': "a1", "SUM(A1:A3)": 5, "AVERAGE(A1:A3)": 2.5,
+                           'COUNTIF(B1:B2,"paid")': 1, 'COUNTIF(A1:A3,">2")': 1, 'SUMIF(B1:B2,"Paid",A1:A2)': 2, 'IF(A1>1,"y",1/0)': "y",
+                           "IFERROR(1/0,9)": 9, "ROUND(2.345,2)": 2.35, "ROUND(-2.5,0)": -3, "MAX(A1:A3)": 3, "A9+1": 1, "$A$1*2": 4, 'A3="X"': True}.items():
+            self.assertEqual(self.run_formula(text, cells), want, text)
+        self.assertEqual(self.run_formula("A1-B$2", {(5, 1): 9.0, (2, 2): 4.0}, (4, 0)), 5)
+
+    def test_unknown_is_never_guessed(self):
+        for text in ("VLOOKUP(A1,B1:C2,2)", "Sheet2!A1", "A:A", "{1,2}", "MyName+1", "1+", "Table1[x]"):
+            with self.subTest(text), self.assertRaises(formulas.Unsupported):
+                formulas.parse(text)
+        with self.assertRaises(formulas.ExcelError):
+            self.run_formula("1/0")
+
+
+class Editing(unittest.TestCase):
+    def setUp(self):
+        for source in server.list_sources():
+            server.delete_source(source["id"])
+
+    def edit(self, command, scope):
+        result = server.answer_query(command, scope)
+        self.assertIn("edit", result, f"{command}: {result['answer']}")
+        return result["edit"]
+
+    def refused(self, command, scope, text):
+        result = server.answer_query(command, scope)
+        self.assertNotIn("edit", result, command)
+        self.assertIn(text, result["answer"])
+
+    def rows(self, source):
+        sheet = server.preview_source(source)["sheets"][0]
+        return [dict(zip(sheet["columns"], r)) for r in sheet["rows"]]
+
+    def test_commands(self):
+        for command, (header, value) in {
+            "change stock of Desk Hub to 50": ("stock", "50"), "please set Desk Hub's stock to fifty": ("stock", "50"),
+            "make Desk Hub stock 50": ("stock", "50"), "set stock to 50 for Desk Hub": ("stock", "50"),
+            "increase stock of Desk Hub by 20": ("stock", "27"), "add 20 units to the stock of desk hub": ("stock", "27"),
+            "reduce stock of Desk Hub by 2": ("stock", "5"), "change the region of customer Acme to North": ("region", "North"),
+            "change revenue of Acme from 62000 to 65000": ("revenue", "65000"), "change revenue of Acme on 13 November to 65000": ("revenue", "65000"),
+            "set revenue in row 2 to 1.5 lakh": ("revenue", "150000"), "change order date of Bluebird to 20 November 2026": ("order_date", "2026-11-20"),
+            "mark Acme as smb": ("segment", "SMB"), "replace Mumbai with Navi Mumbai": ("warehouse", "Navi Mumbai"), "clear warehouse of Voice Mic": ("warehouse", ""),
+        }.items():
+            with self.subTest(command):
+                proposal = edit_commands.propose(command, DEMO, TODAY)
+                self.assertEqual([(h, v) for (_, h), v in proposal.edit.updates.items()], [(header, value)])
+        self.assertEqual(len(edit_commands.propose("set stock of all products in Bengaluru to 40", DEMO, TODAY).edit.updates), 2)
+        self.assertEqual(edit_commands.propose("delete row 2 of demo inventory", DEMO, TODAY).edit.delete, [2])
+        self.assertEqual(edit_commands.propose("add a new customer Zeta, segment SMB, region West", DEMO, TODAY).edit.add, {"customer": "Zeta", "segment": "SMB", "region": "West"})
+
+    def test_unclear_commands_are_refused(self):
+        for command, text in {
+            "change revenue of Acme to 5": "2 rows match", "change stock of Desk Hubb to 5": "Did you mean Desk Hub", "change stock to 5": "which row",
+            "change stock of Desk Hub to lots": "holds numbers", "set warehouse of Desk Hub to =1+1": "plain values", "rename Bluebird to Blue": "could mean",
+            "delete all products in demo inventory": "every row",
+        }.items():
+            with self.subTest(command), self.assertRaises(edit_commands.EditError) as caught:
+                edit_commands.propose(command, DEMO, TODAY)
+            self.assertIn(text, str(caught.exception))
+
+    def test_questions_are_not_commands(self):
+        for question in [*Questions.CASES, "add up the revenue", "update me on sales", "change in revenue this month", "what changed", "compare changes"]:
+            self.assertFalse(edit_commands.is_command(question), question)
+
+    def test_preview_saves_nothing_then_apply_undo(self):
+        demo = server.load_demo()["source_ids"]
+        edit = self.edit("change stock of Desk Hub to 50", demo)
+        self.assertEqual(self.rows(edit["source_id"])[2]["stock"], "7")
+        server.apply_pending(edit["token"])
+        self.assertEqual(self.rows(edit["source_id"])[2]["stock"], "50")
+        self.assertIn("is 50", server.answer_query("stock of Desk Hub", demo)["answer"])
+        self.assertTrue(server.download_info(edit["source_id"])[1].endswith("_edited.csv"))
+        with self.assertRaises(file_editor.EditError):
+            server.apply_pending(edit["token"])  # a token works once
+        self.assertEqual(server.load_demo(), {"loaded": [], "source_ids": demo, "message": "Demo data is ready."})  # edited demo isn't re-added
+        self.assertEqual(server.status()["rows"], 15)
+        server.apply_pending(self.edit("undo", demo)["token"])
+        path, name = server.download_info(edit["source_id"])
+        self.assertEqual((path.read_bytes(), name), (server.DEMO_FILES["demo_inventory.csv"], "demo_inventory.csv"))
+        self.refused("undo", demo, "no edits")
+        server.apply_pending(self.edit("change stock of Desk Hub to 60", demo)["token"])
+        server.delete_source(edit["source_id"])
+        self.assertEqual(len(os.listdir(server.UPLOAD_DIR)), 2)  # every version is removed
+
+    def test_stale_preview_is_rejected(self):
+        demo = server.load_demo()["source_ids"]
+        first, second = self.edit("change stock of Desk Hub to 50", demo), self.edit("change stock of Desk Hub to 60", demo)
+        server.apply_pending(first["token"])
+        with self.assertRaises(file_editor.EditError):
+            server.apply_pending(second["token"])
+        self.assertEqual(self.rows(first["source_id"])[2]["stock"], "50")
+
+    def test_csv_keeps_its_format(self):
+        content = "\ufeffTitle;;\r\nName;Note;Amount\r\nA;\"x; y\";10\r\nB;é;20\r\n;TOTAL;30\r\n".encode()
+        source = upload(("f.csv", content))["uploaded"][0]["id"]
+        server.apply_pending(self.edit("change amount of B to 25", [source])["token"])
+        self.assertEqual(server.download_info(source)[0].read_bytes(), content.replace(b";20", b";25"))
+        server.apply_pending(self.edit("add row name C, amount 5", [source])["token"])
+        server.apply_pending(self.edit("delete B", [source])["token"])
+        self.assertEqual([r["name"] for r in self.rows(source)], ["A", "C"])
+
+    def test_excel_formulas_follow_the_edit(self):
+        source = upload(("book.xlsx", make_xlsx()))["uploaded"][0]["id"]
+        edit = self.edit("set paid of Bo Sen to 200", [source])
+        self.assertEqual([(e["row"], e["column"], e["new"]) for e in edit["effects"]], [(2, "due", "0"), (2, "status", "Paid")])
+        server.apply_pending(edit["token"])
+        saved = server.download_info(source)[0].read_bytes()
+        with zipfile.ZipFile(io.BytesIO(saved)) as z, zipfile.ZipFile(io.BytesIO(make_xlsx())) as before:
+            xml = z.read("xl/worksheets/sheet1.xml").decode()
+            self.assertIn('<f>SUM(D4:D6)</f><v>100</v>', xml)
+            self.assertIn('<f>COUNTIF(E4:E6,"Paid")</f><v>2</v>', xml.replace("&quot;", '"'))
+            self.assertIn('si="0"/><v>0</v>', xml)  # shared formula kept, value refreshed
+            for kept in ('width="30"', 'mc:Ignorable="x14"', 'xmlns:x14="http://x/x14"'):
+                self.assertIn(kept, xml)
+            self.assertIn('fullCalcOnLoad="1"', z.read("xl/workbook.xml").decode())
+            for name in before.namelist():
+                if name not in {"xl/worksheets/sheet1.xml", "xl/workbook.xml"}:
+                    self.assertEqual(z.read(name), before.read(name), name)
+        self.assertIn("is 100", server.answer_query("total due", [source])["answer"])
+        server.apply_pending(self.edit("set due date of Ana Rao to 5 December 2026", [source])["token"])
+        self.assertEqual(self.rows(source)[0]["due_date"], "2026-12-05")
+        self.refused("set due of Ana Rao to 5", [source], "Change amount or paid instead")
+        self.refused("add row name Zed, amount 5", [source], "totals or notes below")
+        self.refused("delete Ana Rao", [source], "shared formula")
+        server.apply_pending(self.edit("delete Cy Das", [source])["token"])
+        with zipfile.ZipFile(server.download_info(source)[0]) as z:
+            self.assertNotIn("xl/calcChain.xml", z.namelist())
+            self.assertNotIn("calcChain", z.read("[Content_Types].xml").decode() + z.read("xl/_rels/workbook.xml.rels").decode())
+            self.assertIn('<f>SUM(B4:B6)</f><v>300</v>', z.read("xl/worksheets/sheet1.xml").decode())
+        self.assertEqual(len(self.rows(source)), 2)
+        for _ in range(3):
+            server.apply_pending(self.edit("undo", [source])["token"])
+        self.assertEqual(server.download_info(source)[0].read_bytes(), make_xlsx())
 
 
 if __name__ == "__main__":

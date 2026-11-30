@@ -12,7 +12,9 @@ import streamlit.components.v1 as components
 from server import (
     ai_enabled,
     demo_source_ids,
+    download_info,
     answer_query,
+    apply_pending,
     delete_source,
     get_sheets,
     ingest_file,
@@ -191,6 +193,11 @@ if indexed_files:
         with st.expander("Preview", expanded=True):
             for source_id in sorted(scope_ids):
                 preview = preview_source(source_id)
+                if preview:
+                    stored, download_name = download_info(source_id)
+                    edits = len(preview["edits"])
+                    st.download_button(f"Download {download_name}" + (f" ({edits} edit{'s' if edits != 1 else ''})" if edits else ""),
+                                       stored.read_bytes(), file_name=download_name, key=f"download_{source_id}")
                 for sheet in (preview or {}).get("sheets", []):
                     st.caption(f"{preview['filename']} · {sheet['name']} · {sheet['row_count']} rows")
                     st.dataframe([dict(zip(sheet["columns"], row)) for row in sheet["rows"]], width="stretch", hide_index=True)
@@ -219,6 +226,33 @@ if not question and st.session_state.question_to_run:
     question = st.session_state.question_to_run
     st.session_state.question_to_run = ""
 
+pending = st.session_state.get("pending_edit")
+reply = re.sub(r"[^a-z ]", "", (question or "").lower()).strip()
+CONFIRM = {"yes", "yes please", "confirm", "yes confirm", "save", "save it", "apply", "do it", "go ahead", "ok", "okay"}
+CANCEL = {"no", "cancel", "cancel it", "dont", "dont save", "discard", "stop", "never mind", "nevermind"}
+
+
+def finish_edit(confirmed: bool) -> None:
+    edit = st.session_state.pop("pending_edit", None)
+    if not edit:
+        return
+    text = "Cancelled. Nothing was changed."
+    if confirmed:
+        try:
+            title = apply_pending(edit["token"])["title"]
+            text = f"✓ Saved: {title}." + ("" if title.startswith("Undo") else " Say “undo” to reverse it.")
+        except ValueError as exc:
+            text = str(exc)
+    st.session_state.conversation.append({"role": "assistant", "text": text})
+
+
+if pending and reply in CONFIRM | CANCEL:
+    st.session_state.conversation.append({"role": "user", "text": question})
+    finish_edit(reply in CONFIRM)
+    st.rerun()
+if question and pending:
+    st.session_state.pop("pending_edit")
+
 if question:
     if not indexed_sheets:
         st.session_state.conversation.append({"role": "user", "text": question})
@@ -228,6 +262,8 @@ if question:
             result = answer_query(question, scope_ids)
         st.session_state.conversation.append({"role": "user", "text": question})
         st.session_state.conversation.append({"role": "assistant", "result": result})
+        if result.get("edit"):
+            st.session_state.pending_edit = result["edit"]
 
 if st.session_state.conversation:
     for message in st.session_state.conversation:
@@ -239,6 +275,23 @@ if st.session_state.conversation:
                 st.info(message["text"])
                 continue
             result = message["result"]
+            if result.get("edit"):
+                edit = result["edit"]
+                st.markdown('<div class="answer-title">Check this change</div>', unsafe_allow_html=True)
+                st.subheader(plain(edit["title"]))
+                if edit["changes"]:
+                    st.dataframe([{**c, "row": str(c["row"])} for c in edit["changes"]], width="stretch", hide_index=True)
+                if edit["effects"]:
+                    st.caption("Formulas will also update")
+                    st.dataframe(edit["effects"], width="stretch", hide_index=True)
+                for note in edit["notes"]:
+                    st.warning(plain(note))
+                if (st.session_state.get("pending_edit") or {}).get("token") == edit["token"]:
+                    st.caption(f"{plain(edit['filename'])} · not saved yet. Use the buttons, or say “confirm” or “cancel”.")
+                    confirm_col, cancel_col, _ = st.columns([1, 1, 3])
+                    confirm_col.button("Confirm and save", type="primary", key=f"confirm_{edit['token']}", on_click=finish_edit, args=(True,))
+                    cancel_col.button("Cancel", key=f"cancel_{edit['token']}", on_click=finish_edit, args=(False,))
+                continue
             summary_label = "✦ AI summary" if result.get("ai_used") else "✦ Answer · calculated from your files"
             st.markdown(f'<div class="answer-title">{summary_label}</div>', unsafe_allow_html=True)
             st.subheader(plain(result["summary"]))

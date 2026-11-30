@@ -52,6 +52,15 @@
       .preview-head strong { font-size: 13px; overflow-wrap: anywhere; }
       .preview-head small { display: block; margin-top: 3px; font: 10px 'DM Mono', monospace; color: #7c8681; }
       .preview-head button, .scope-bar button { border: 1px solid #d7dfd4; background: none; border-radius: 999px; padding: 6px 11px; font: 10px 'DM Mono', monospace; color: #5d6a62; cursor: pointer; white-space: nowrap; }
+      .preview-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+      .preview-actions a { border: 1px solid #d7dfd4; border-radius: 999px; padding: 6px 11px; font: 10px 'DM Mono', monospace; color: #5d6a62; text-decoration: none; }
+      .edit-old { text-decoration: line-through; color: #a05a5a !important; }
+      .edit-new { background: #eef7cf; color: #3f4d0e !important; font-weight: 600; }
+      .edit-gap { margin: 14px 0 7px; }
+      .edit-note { font-size: 11px; color: #738079; }
+      .edit-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; margin-top: 15px; font: 11px 'DM Mono', monospace; color: #738079; }
+      .edit-actions button, .edit-actions a { border: 1px solid #d7dfd4; border-radius: 999px; padding: 9px 15px; background: #fff; color: #0b1014; font: 12px 'Manrope', sans-serif; font-weight: 700; cursor: pointer; text-decoration: none; }
+      .edit-actions .edit-confirm { background: #d0f758; border-color: #d0f758; }
       .preview-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px; }
       .preview-tabs button { border: 0; background: #f1f4ec; border-radius: 8px; padding: 6px 10px; margin-bottom: 10px; font-size: 11px; cursor: pointer; }
       .preview-tabs button.active { background: #0b1014; color: #fff; }
@@ -64,10 +73,13 @@
       .scope-bar b { color: #0b1014; overflow-wrap: anywhere; }
       .ask-dock { position: sticky; bottom: 0; z-index: 5; background: #f5f6f0; padding-block: 6px 12px; }
       .conversation.has-messages { overflow: visible; }
+      .message-list, .chat-message, .conversation { min-width: 0; }
+      .answer-card { max-width: 100%; }
+      .answer-footer, .source-pill, .source-detail span { min-width: 0; overflow-wrap: anywhere; }
       .chat-message { scroll-margin: 16px 0 170px; }
       .preview-scroll { scrollbar-width: thin; }
       [hidden] { display: none !important; }
-      .chat-area { min-width: 0; }
+      .chat-area { min-width: 0; overflow-x: clip; }
       .source-remove { border: 0; background: none; color: #99a19d; font: 11px 'DM Mono', monospace; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
       .source-remove:hover, .source-remove.armed { background: #efc8c8; color: #a22e2e; }
     </style>
@@ -104,13 +116,13 @@
       <section class="chat-area">
         <div class="chat-heading"><div><p class="kicker">VoxLayer intelligence</p><h1>Ask your business<br /><em>anything.</em></h1></div><div class="stats"><span><b id="rowCount">0</b> rows indexed</span><span><b id="sheetCount">0</b> sheets mapped</span></div></div>
         <section class="preview-panel" id="previewPanel" aria-label="File preview" hidden>
-          <div class="preview-head"><div><strong id="previewTitle"></strong><small id="previewMeta"></small></div><button type="button" id="previewClose" aria-label="Close preview">Close ×</button></div>
+          <div class="preview-head"><div><strong id="previewTitle"></strong><small id="previewMeta"></small></div><div class="preview-actions"><button type="button" id="previewUndo" hidden>Undo</button><a id="previewDownload" href="#">Download</a><button type="button" id="previewClose" aria-label="Close preview">Close ×</button></div></div>
           <div class="preview-tabs" id="previewTabs"></div>
           <div class="preview-scroll"><table class="answer-table" id="previewTable"></table></div>
           <div class="preview-questions" id="previewQuestions"></div>
         </section>
         <div class="conversation" id="conversation">
-          <div class="welcome-state" id="welcomeState"><div class="welcome-mark"><span class="brand-mark"><i></i><i></i><i></i></span></div><p class="kicker">Ready when you are</p><h2>Ask a question about<br />your uploaded files.</h2><p class="welcome-copy">Try a question below, or say it out loud with the microphone.</p><div class="suggestion-grid"><button data-question="Which customers drove the most revenue?">Top customers by revenue <span>↗</span></button><button data-question="Which products are running low on stock?">Products running low <span>↗</span></button><button data-question="How many records are in my data?">Count my records <span>↗</span></button></div></div>
+          <div class="welcome-state" id="welcomeState"><div class="welcome-mark"><span class="brand-mark"><i></i><i></i><i></i></span></div><p class="kicker">Ready when you are</p><h2>Ask a question about<br />your uploaded files.</h2><p class="welcome-copy">Try a question below, or say it out loud. You can edit too: “change stock of Desk Hub to 50”.</p><div class="suggestion-grid"><button data-question="Which customers drove the most revenue?">Top customers by revenue <span>↗</span></button><button data-question="Which products are running low on stock?">Products running low <span>↗</span></button><button data-question="How many records are in my data?">Count my records <span>↗</span></button></div></div>
           <div id="messageList" class="message-list" aria-live="polite"></div>
         </div>
         <div class="ask-dock"><div class="scope-bar" id="scopeBar" hidden><span>Asking only:</span><b id="scopeLabel"></b><button type="button" id="scopeClear">Ask all files</button></div>

@@ -41,6 +41,10 @@ function renderPreview() {
   previewPanel.hidden = !previewData;
   if (!previewData) return;
   const sheet = previewData.sheets[previewSheet];
+  const editCount = previewData.edits.length;
+  document.querySelector('#previewDownload').href = `/api/sources/${Number(previewData.id)}/download`;
+  document.querySelector('#previewUndo').hidden = !editCount;
+  document.querySelector('#previewUndo').textContent = `Undo (${editCount})`;
   document.querySelector('#previewTitle').textContent = previewData.filename;
   document.querySelector('#previewMeta').textContent = `${number(sheet.row_count)} rows · ${sheet.columns.length} columns${sheet.rows.length < sheet.row_count ? ` · showing first ${sheet.rows.length}` : ''}`;
   document.querySelector('#previewTabs').innerHTML = previewData.sheets.length > 1 ? previewData.sheets.map((item, index) => `<button type="button" data-sheet="${index}" class="${index === previewSheet ? 'active' : ''}">${escapeHtml(item.name)}</button>`).join('') : '';
@@ -172,6 +176,11 @@ fileInput.addEventListener('change', (event) => uploadFiles(event.target.files))
 dropzone.addEventListener('drop', (event) => uploadFiles(event.dataTransfer.files));
 loadDemoButton.addEventListener('click', loadDemoFiles);
 document.querySelector('#scopeClear').addEventListener('click', () => setScope(null));
+document.querySelector('#previewUndo').addEventListener('click', () => {
+  if (!scope?.ids.includes(previewData.id) || scope.ids.length > 1) setScope([previewData.id], previewData.filename);
+  input.value = 'undo';
+  form.requestSubmit();
+});
 document.querySelector('#previewClose').addEventListener('click', closePreview);
 previewPanel.addEventListener('click', (event) => {
   const tab = event.target.closest('[data-sheet]');
@@ -225,10 +234,78 @@ function renderAnswer(result, assistantMessage) {
   scrollConversation();
 }
 
+// An edit waiting for "confirm" or "cancel".
+let pendingEdit = null;
+
+function renderEdit(result, message) {
+  closePendingEdit('Replaced by a newer request.');
+  const edit = result.edit;
+  const rowsOf = (items) => items.map((item) => `<tr><td>${escapeHtml(item.row)}</td><td>${escapeHtml(String(item.column).replaceAll('_', ' '))}</td><td class="edit-old">${escapeHtml(item.old) || '(blank)'}</td><td class="edit-new">${escapeHtml(item.new) || '(blank)'}</td></tr>`).join('');
+  const tableOf = (items) => `<div class="answer-card"><table class="answer-table"><thead><tr><th>Row</th><th>Column</th><th>Now</th><th>New</th></tr></thead><tbody>${rowsOf(items)}</tbody></table></div>`;
+  const more = edit.change_count > edit.changes.length ? `<p class="edit-note">…and ${number(edit.change_count - edit.changes.length)} more.</p>` : '';
+  const effects = edit.effects.length ? `<div class="summary-label edit-gap">Formulas will also update</div>${tableOf(edit.effects)}${edit.effect_count > edit.effects.length ? `<p class="edit-note">…and ${number(edit.effect_count - edit.effects.length)} more.</p>` : ''}` : '';
+  const notes = edit.notes.map((note) => `<div class="ai-warning edit-gap">${escapeHtml(note)}</div>`).join('');
+  message.innerHTML = `<div class="summary-card"><div class="summary-label">Check this change · not saved yet</div><p>${escapeHtml(edit.title)}</p></div>${edit.changes.length ? tableOf(edit.changes) : ''}${more}${effects}${notes}<div class="edit-actions"><button type="button" class="edit-confirm">Confirm and save</button><button type="button" class="edit-cancel">Cancel</button><span>${escapeHtml(edit.filename)}${edit.sheet ? ` → ${escapeHtml(edit.sheet)}` : ''} · or say “confirm” / “cancel”</span></div>`;
+  pendingEdit = { edit, message };
+  message.querySelector('.edit-confirm').addEventListener('click', () => confirmEdit());
+  message.querySelector('.edit-cancel').addEventListener('click', () => closePendingEdit('Cancelled. Nothing was changed.'));
+  scrollConversation();
+}
+
+function closePendingEdit(text) {
+  if (!pendingEdit) return;
+  const actions = pendingEdit.message.querySelector('.edit-actions');
+  pendingEdit = null;
+  if (actions) actions.textContent = text;
+}
+
+async function confirmEdit() {
+  if (!pendingEdit) return;
+  const { edit, message } = pendingEdit;
+  pendingEdit = null;
+  const actions = message.querySelector('.edit-actions');
+  actions.textContent = 'Saving…';
+  try {
+    const response = await fetch('/api/edits/apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: edit.token }) });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || 'Could not save that change');
+    message.querySelector('.summary-label').textContent = 'Saved';
+    actions.innerHTML = `<b>✓ Saved</b><a href="/api/sources/${Number(result.source_id)}/download">Download file</a>${edit.changes.length ? '<span>Say “undo” to reverse it</span>' : ''}`;
+    await refreshStatus();
+    const sheet = previewSheet;
+    if (await openPreview(result.source_id)) {
+      previewSheet = Math.min(sheet, previewData.sheets.length - 1);
+      renderPreview();
+      edit.changes.forEach((change) => markChanged(edit.sheet, change));
+    }
+  } catch (error) {
+    actions.textContent = error.message;
+  }
+}
+
+function markChanged(sheetName, change) {
+  const sheet = previewData.sheets[previewSheet];
+  if (sheet.name !== sheetName || typeof change.row !== 'number') return;
+  const column = sheet.columns.indexOf(change.column);
+  document.querySelector('#previewTable').tBodies[0]?.rows[change.row - 1]?.cells[column + 1]?.classList.add('edit-new');
+}
+
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const question = input.value.trim();
   if (!question) return input.focus();
+  const reply = question.toLowerCase().replace(/[^a-z ]/g, '').trim();
+  if (pendingEdit && /^(yes|yes please|yeah|yep|confirm|confirmed|yes confirm|confirm and save|save|save it|yes save it|apply|apply it|do it|go ahead|ok|okay)$/.test(reply)) {
+    input.value = '';
+    confirmEdit();
+    return;
+  }
+  if (pendingEdit && /^(no|no thanks|nope|cancel|cancel it|dont|do not|dont save|discard|stop|never mind|nevermind)$/.test(reply)) {
+    input.value = '';
+    closePendingEdit('Cancelled. Nothing was changed.');
+    return;
+  }
+  closePendingEdit('Not saved, because you moved on.');
   welcomeState.classList.add('hidden');
   addMessage('user', `<div class="message-label">You</div><p>${escapeHtml(question)}</p>`);
   const assistantMessage = addMessage('assistant', '<div class="loading"><i></i> Searching indexed business data…</div>');
@@ -237,7 +314,10 @@ form.addEventListener('submit', async (event) => {
     const response = await fetch('/api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, source_ids: scope ? scope.ids : null }) });
     const result = await response.json();
     if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Please ask a question between 2 and 1,000 characters.');
-    renderAnswer(result, assistantMessage);
+    if (result.edit) renderEdit(result, assistantMessage);
+    else if (result.mode === 'edit not made') assistantMessage.innerHTML = `<div class="summary-card"><div class="summary-label">No change made</div><p>${escapeHtml(result.answer)}</p></div>`;
+    else renderAnswer(result, assistantMessage);
+    scrollConversation();
   } catch (error) {
     assistantMessage.innerHTML = `<p class="answer-copy">${escapeHtml(error.message)}</p>`;
   }

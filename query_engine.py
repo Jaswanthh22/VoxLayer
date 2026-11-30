@@ -352,11 +352,15 @@ def read_question(question: str, intent: Intent, table: Table, skip_words: set[s
 
     # --- metric
     asked_metric = token_set & ALL_METRIC_WORDS
+    if intent.count:  # "how many customers are paid": a status, not an amount
+        states = {t for t in asked_metric if any(h[2] == {t} for h in table.value_index.get(t, []))}
+        if states and not any(states < set(words(c)) <= token_set for c in table.numeric_columns):
+            asked_metric -= states
     strong = asked_metric - WEAK_METRIC_WORDS
     best: tuple[float, str | None] = (0, None)
     for column in table.numeric_columns:
         cw = set(words(column))
-        s = 3.0 * len(cw & strong) + 1.5 * len(cw & (token_set - STOP_FORMS - strong))
+        s = 3.0 * len(cw & strong) + 1.5 * len(cw & (token_set - STOP_FORMS - strong - (ALL_METRIC_WORDS - asked_metric)))
         if cw <= token_set:
             s += 3
         for members in CONCEPTS.values():
@@ -787,6 +791,10 @@ def answer(question: str, tables: list[Table], today: date | None = None) -> Res
         unit_metric = reading.metric_explicit and not reading.dimension_explicit and stock == metric and not intent.count_rows
         if not unit_metric:
             if reading.dimension_explicit and not intent.count_rows:
+                from_name = reading.named and set(words(metric or "")) & set(tokens) <= set(words(f"{table.filename} {table.sheet_name}"))
+                if reading.metric_explicit and metric and not by_request and not from_name:  # "how many customers have credit due"
+                    scoped = [r for r in scoped if (parse_number(r.get(metric)) or 0) > 0]
+                    where += f" with {pretty(metric)} above 0"
                 unique = {str(r.get(reading.dimension) or "").strip() for r in scoped} - {""}
                 noun = pretty(reading.dimension).removesuffix(" name")
                 count = len(unique)

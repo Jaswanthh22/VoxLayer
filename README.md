@@ -11,6 +11,7 @@ VoxLayer turns Excel and CSV files into a workspace you can talk to. Numbers are
 - **Calculated answers.** Totals, averages, counts, rankings, filters, dates, comparisons and low-stock checks.
 - **Answers across files.** Sheets that share a key column are joined when a question needs both. Joins that would inflate totals are skipped.
 - **Handles untidy spreadsheets.** Title rows, totals footers, Excel dates, ₹/$/€ amounts, lakh and crore, and negatives in brackets.
+- **Edit by voice.** Say a change, check the preview, then confirm. Excel formulas that depend on it are updated, originals are kept, and edits can be undone and downloaded.
 - **Source tracking.** Answers drawn from your data list the file, sheet and scope, with record numbers where available.
 - **Says when it doesn't know.** Ask for a customer who isn't in the data and it tells you, instead of returning everyone's total.
 
@@ -87,6 +88,26 @@ If Gemini fails, the app shows the error and falls back to the calculated answer
 
 In Streamlit, click inside the voice box before using the shortcut. You can also dictate into the question box with a tool such as Wispr Flow.
 
+### Editing by voice or text
+
+Commands never save straight away. VoxLayer shows the old and new values, and any formula results that will change, then waits for **Confirm** or **Cancel** (click or say it).
+
+| Say | What it does |
+|---|---|
+| "Change stock of Desk Hub to 50" | Sets one cell |
+| "Increase stock of Voice Mic by 20" / "Reduce … by 10%" | Adjusts a number |
+| "Change revenue of Acme on 13 November to 65000" | Picks one of several matching rows |
+| "Set stock of all products in Bengaluru to 40" | Changes several rows |
+| "Mark Acme as SMB" / "Replace Mumbai with Navi Mumbai" | Changes a label |
+| "Add row product Mega Hub, stock 40, warehouse Delhi" | Adds a row |
+| "Delete Flow Pad" | Deletes a row |
+| "Undo" | Reverses the last edit |
+
+- Unclear commands are refused with a question, not guessed. Cells that contain formulas are never overwritten.
+- **Download** gives you the edited file. Formatting, charts and formulas in Excel files are preserved.
+- In Excel files, rows can be added only to sheets with no formulas, Excel tables or totals below the data, and deleting a row leaves it blank. CSV files have no such limits.
+- Formulas VoxLayer can't recalculate are reported before you confirm; Excel refreshes them when the file is opened.
+
 ## How it works
 
 ```mermaid
@@ -117,6 +138,8 @@ flowchart LR
 | `server.py` | FastAPI app, storage, search and Gemini |
 | `query_engine.py` | Question understanding and calculations |
 | `parsing.py` | Excel and CSV parsing |
+| `edit_commands.py` | Understanding edit commands |
+| `file_editor.py`, `formulas.py` | Cell-level file editing and formula recalculation |
 | `app.html`, `app.css`, `app.js` | Web workspace |
 | `index.html`, `styles.css`, `script.js` | Landing page |
 | `streamlit_app.py`, `voice_component/` | Streamlit app and its voice input |
@@ -134,7 +157,9 @@ flowchart LR
 | `DELETE` | `/api/sources/{id}` | Remove a file and its identical copies |
 | `POST` | `/api/upload` | Upload files (multipart field `files`) |
 | `POST` | `/api/demo` | Load the demo data |
-| `POST` | `/api/ask` | Ask a question |
+| `POST` | `/api/ask` | Ask a question, or preview an edit |
+| `POST` | `/api/edits/apply` | Save a previewed edit, using its `token` |
+| `GET` | `/api/sources/{id}/download` | Download the current version of a file |
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/ask \
@@ -166,7 +191,7 @@ Uploads are kept on local disk, so without persistent storage they can be lost w
 - With Gemini on, questions and the relevant rows or results are sent to Google.
 - Browser speech recognition may send audio to the browser vendor.
 - The web server only exposes a fixed list of public files. Don't serve this folder with `python3 -m http.server`, which would expose `.env` and the database.
-- There are no user accounts. **Everyone who can open a deployment shares the same files and can delete them**, so don't upload confidential data to a public one.
+- There are no user accounts. **Everyone who can open a deployment shares the same files and can edit or delete them**, so don't upload confidential data to a public one.
 
 ## Limitations and roadmap
 

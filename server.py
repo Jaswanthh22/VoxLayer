@@ -5,7 +5,9 @@ import http.client
 import json
 import logging
 import os
+import secrets
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -21,7 +23,9 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+import edit_commands
 import query_engine as engine
+from file_editor import EditError, apply_edit
 from parsing import MAX_FILE_BYTES, parse_file, safe_identifier
 
 log = logging.getLogger("voxlayer")
@@ -109,6 +113,14 @@ def init_db() -> None:
             connection.execute("ALTER TABLE sources ADD COLUMN content_hash TEXT")
         if "parser_version" not in columns:
             connection.execute("ALTER TABLE sources ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 1")
+        if "origin_hash" not in columns:  # the file as first uploaded; stays the same when it is edited
+            connection.execute("ALTER TABLE sources ADD COLUMN origin_hash TEXT")
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS edits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL, summary TEXT NOT NULL,
+                before_stored TEXT NOT NULL, before_hash TEXT NOT NULL, after_stored TEXT NOT NULL, after_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL, undone INTEGER NOT NULL DEFAULT 0)"""
+        )
         try:
             connection.execute(
                 """CREATE VIRTUAL TABLE IF NOT EXISTS row_search USING fts5(
@@ -182,13 +194,14 @@ def migrate_sources() -> None:
                 continue
             clear_index(connection, source["id"])
             write_index(connection, source["id"], source["filename"], parsed)
+        connection.execute("UPDATE sources SET origin_hash = content_hash WHERE origin_hash IS NULL")
 
 
 init_db()
 migrate_sources()
 
 # Identical files count once: only the newest copy of each is used.
-ACTIVE = "sources.id IN (SELECT MAX(id) FROM sources GROUP BY COALESCE(content_hash, id))"
+ACTIVE = "sources.id IN (SELECT MAX(id) FROM sources GROUP BY COALESCE(origin_hash, id))"
 
 
 def ingest_file(filename: str, content: bytes) -> dict[str, Any]:
@@ -202,14 +215,14 @@ def ingest_file(filename: str, content: bytes) -> dict[str, Any]:
         with db() as connection:
             connection.execute("UPDATE sources SET id = id WHERE 0")
             existing = connection.execute(
-                "SELECT * FROM sources WHERE content_hash = ? ORDER BY id DESC LIMIT 1", (digest,)
+                "SELECT * FROM sources WHERE origin_hash = ? OR content_hash = ? ORDER BY id DESC LIMIT 1", (digest, digest)
             ).fetchone()
             if existing:
                 return {"id": existing["id"], "filename": existing["filename"], "sheets": existing["sheet_count"],
                         "rows": existing["row_count"], "duplicate": True}
             source_id = connection.execute(
-                "INSERT INTO sources(filename, stored_name, uploaded_at, size_bytes, content_hash) VALUES (?, ?, ?, ?, ?)",
-                (filename, stored_name, datetime.now(timezone.utc).isoformat(), len(content), digest),
+                "INSERT INTO sources(filename, stored_name, uploaded_at, size_bytes, content_hash, origin_hash) VALUES (?, ?, ?, ?, ?, ?)",
+                (filename, stored_name, datetime.now(timezone.utc).isoformat(), len(content), digest, digest),
             ).lastrowid
             sheets, rows = write_index(connection, source_id, filename, parsed)
             stored_path.write_bytes(content)
@@ -224,7 +237,8 @@ def list_sources() -> list[dict[str, Any]]:
     with db() as connection:
         rows = connection.execute(
             f"""SELECT sources.id, sources.filename, sources.uploaded_at, sources.sheet_count, sources.row_count,
-                       (SELECT COUNT(*) FROM sources AS c WHERE c.content_hash = sources.content_hash) AS copies,
+                       (SELECT COUNT(*) FROM sources AS c WHERE c.origin_hash = sources.origin_hash) AS copies,
+                       (SELECT COUNT(*) FROM edits WHERE source_id = sources.id AND undone = 0) AS edits,
                        (SELECT GROUP_CONCAT(sheet_name, ', ') FROM sheets WHERE source_id = sources.id) AS sheets
                 FROM sources WHERE {ACTIVE} ORDER BY sources.id DESC"""
         ).fetchall()
@@ -238,21 +252,32 @@ def delete_source(source_id: int) -> bool:
         if source is None:
             return False
         copies = connection.execute(
-            "SELECT id, stored_name FROM sources WHERE id = ? OR content_hash = ?", (source_id, source["content_hash"])
+            "SELECT id, stored_name FROM sources WHERE id = ? OR origin_hash = ?", (source_id, source["origin_hash"])
         ).fetchall()
+        stored = {copy["stored_name"] for copy in copies}
         for copy in copies:
+            for row in connection.execute("SELECT before_stored, after_stored FROM edits WHERE source_id = ?", (copy["id"],)):
+                stored |= {row["before_stored"], row["after_stored"]}
+            connection.execute("DELETE FROM edits WHERE source_id = ?", (copy["id"],))
             clear_index(connection, copy["id"])
             connection.execute("DELETE FROM sources WHERE id = ?", (copy["id"],))
-    for copy in copies:
-        (UPLOAD_DIR / Path(copy["stored_name"]).name).unlink(missing_ok=True)
+    for name in stored:
+        (UPLOAD_DIR / Path(name).name).unlink(missing_ok=True)
     return True
 
 
 def demo_source_ids() -> list[int]:
     hashes = {hashlib.sha256(content).hexdigest() for content in DEMO_FILES.values()}
     with db() as connection:
-        rows = connection.execute(f"SELECT id, content_hash FROM sources WHERE {ACTIVE}").fetchall()
-    return [row["id"] for row in rows if row["content_hash"] in hashes]
+        rows = connection.execute(f"SELECT id, origin_hash FROM sources WHERE {ACTIVE}").fetchall()
+    return [row["id"] for row in rows if row["origin_hash"] in hashes]
+
+
+def edit_history(source_id: int) -> list[str]:
+    """Edits still in effect, newest first."""
+    with db() as connection:
+        rows = connection.execute("SELECT summary FROM edits WHERE source_id = ? AND undone = 0 ORDER BY id DESC", (source_id,)).fetchall()
+    return [row["summary"] for row in rows]
 
 
 def preview_source(source_id: int, limit: int = 50) -> dict[str, Any] | None:
@@ -269,6 +294,7 @@ def preview_source(source_id: int, limit: int = 50) -> dict[str, Any] | None:
             for t in tables
         ],
         "suggestions": engine.suggest(tables),
+        "edits": edit_history(source_id),
     }
 
 
@@ -437,6 +463,13 @@ def answer_query(question: str, source_ids: list[int] | None = None) -> dict[str
     if not tables:
         return respond("Upload at least one Excel or CSV file, then ask me a question about it.", mode="empty")
 
+    if edit_commands.is_command(question):
+        try:
+            edit = propose_edit(question, source_ids)
+        except EditError as exc:
+            return respond(str(exc), mode="edit not made")
+        return {**respond(f"{edit['title']}?", mode="edit preview · not saved yet"), "edit": edit}
+
     result = engine.answer(question, tables)
     if result:
         table = result.table
@@ -479,6 +512,170 @@ def answer_query(question: str, source_ids: list[int] | None = None) -> dict[str
     )
 
 
+# --------------------------------------------------------------------------- editing
+
+PENDING_SECONDS = 600
+_pending: dict[str, dict[str, Any]] = {}
+_edit_lock = threading.Lock()
+
+
+def _source_row(source_id: int) -> sqlite3.Row:
+    with db() as connection:
+        row = connection.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+    if row is None:
+        raise EditError("That file is no longer indexed.")
+    return row
+
+
+def _remember(item: dict[str, Any]) -> str:
+    now = time.time()
+    for token in [t for t, p in _pending.items() if now - p["created"] > PENDING_SECONDS]:
+        _pending.pop(token, None)
+    while len(_pending) >= 20:
+        _pending.pop(min(_pending, key=lambda t: _pending[t]["created"]), None)
+    token = secrets.token_urlsafe(18)
+    _pending[token] = {**item, "created": now}
+    return token
+
+
+def _side_effects(before: list, after: list, proposal: edit_commands.Proposal) -> list[dict[str, Any]]:
+    """Check the rebuilt file says exactly what was asked, and list any cells its formulas changed."""
+    table, edit = proposal.table, proposal.edit
+    old = {name: (headers, data) for name, headers, data in before}
+    new = {name: (headers, data) for name, headers, data in after}
+    failed = EditError("I couldn't make that change safely, so nothing was changed.")
+    if list(old) != list(new) and not edit.delete:
+        raise failed
+    effects: list[dict[str, Any]] = []
+    for name, (headers, data) in old.items():
+        if name not in new or new[name][0] != headers:
+            raise failed
+        result = new[name][1]
+        rows = [(i, list(row)) for i, row in enumerate(data, start=1)]
+        if name == table.sheet_name:
+            rows = [(i, row) for i, row in rows if i not in edit.delete]
+        extra = 1 if edit.add and name == table.sheet_name else 0
+        if len(result) != len(rows) + extra:
+            raise failed
+        for (record_id, row), after_row in zip(rows, result):
+            for header, a, b in zip(headers, row, after_row):
+                asked = edit.updates.get((record_id, header)) if name == table.sheet_name else None
+                if asked is not None:
+                    x, y = engine.parse_number(asked), engine.parse_number(b)
+                    percent = asked.endswith("%") and x is not None and y is not None and abs(x / 100 - y) < 1e-9
+                    if not (asked == b or percent or (x is not None and x == y)):
+                        raise failed
+                elif a != b:
+                    effects.append({"row": record_id, "column": header, "old": a, "new": b})
+    return effects
+
+
+def propose_edit(question: str, source_ids: list[int] | None) -> dict[str, Any]:
+    """Work out an edit and show it. Nothing is saved until apply_pending() is called."""
+    if edit_commands.POLITE.sub("", question.strip()).lower().startswith("undo"):
+        return propose_undo(source_ids)
+    proposal = edit_commands.propose(question, load_tables(source_ids))
+    source = _source_row(proposal.table.source_id)
+    path = UPLOAD_DIR / source["stored_name"]
+    if not path.is_file():
+        raise EditError("The original file is missing, so it can't be edited. Upload it again.")
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != source["content_hash"]:
+        raise EditError("The stored file has changed on disk. Upload it again before editing.")
+    try:
+        new_content, warnings = apply_edit(source["filename"], content, proposal.table.sheet_name, proposal.edit)
+        effects = _side_effects(parse_file(source["filename"], content), parse_file(source["filename"], new_content), proposal)
+    except EditError:
+        raise
+    except Exception as exc:
+        log.exception("Edit failed")
+        raise EditError("I couldn't make that change safely, so nothing was changed.") from exc
+    token = _remember({
+        "kind": "edit", "source_id": source["id"], "hash": source["content_hash"], "content": new_content, "title": proposal.title,
+    })
+    return {
+        "token": token, "source_id": source["id"], "filename": source["filename"], "sheet": proposal.table.sheet_name,
+        "title": proposal.title, "changes": proposal.changes[:50], "change_count": len(proposal.changes),
+        "effects": effects[:20], "effect_count": len(effects), "notes": proposal.notes + warnings,
+    }
+
+
+def propose_undo(source_ids: list[int] | None) -> dict[str, Any]:
+    with db() as connection:
+        where = f"AND source_id IN ({','.join('?' for _ in source_ids)})" if source_ids else ""
+        row = connection.execute(f"SELECT * FROM edits WHERE undone = 0 {where} ORDER BY id DESC LIMIT 1", tuple(source_ids or [])).fetchone()
+    if row is None:
+        raise EditError("There are no edits to undo.")
+    source = _source_row(row["source_id"])
+    token = _remember({"kind": "undo", "source_id": source["id"], "hash": source["content_hash"], "edit_id": row["id"], "title": f"Undo: {row['summary']}"})
+    return {"token": token, "source_id": source["id"], "filename": source["filename"], "sheet": "", "title": f"Undo: {row['summary']}",
+            "changes": [], "change_count": 0, "effects": [], "effect_count": 0, "notes": []}
+
+
+def apply_pending(token: str) -> dict[str, Any]:
+    """Save a previewed edit. The previous version of the file is kept so it can be undone."""
+    with _edit_lock:
+        item = _pending.pop(token, None)
+        if item is None or time.time() - item["created"] > PENDING_SECONDS:
+            raise EditError("That change has expired. Please ask for it again.")
+        source = _source_row(item["source_id"])
+        if source["content_hash"] != item["hash"]:
+            raise EditError("The file changed since this preview. Please ask for the edit again.")
+        now = datetime.now(timezone.utc).isoformat()
+        written: Path | None = None
+        try:
+            if item["kind"] == "undo":
+                with db() as connection:
+                    edit = connection.execute("SELECT * FROM edits WHERE id = ? AND undone = 0", (item["edit_id"],)).fetchone()
+                if edit is None or edit["after_hash"] != source["content_hash"]:
+                    raise EditError("That edit can no longer be undone.")
+                stored, digest = edit["before_stored"], edit["before_hash"]
+                content = (UPLOAD_DIR / stored).read_bytes()
+            else:
+                content = item["content"]
+                digest = hashlib.sha256(content).hexdigest()
+                stored = f"{uuid.uuid4().hex}_{safe_identifier(Path(source['filename']).stem, 'upload')[:80]}{Path(source['filename']).suffix.lower()}"
+            parsed = parse_file(source["filename"], content)
+            if item["kind"] == "edit":
+                written = UPLOAD_DIR / stored
+                written.write_bytes(content)
+            with db() as connection:
+                # Only succeeds if no other window or process edited the file in the meantime.
+                updated = connection.execute(
+                    "UPDATE sources SET stored_name = ?, content_hash = ?, size_bytes = ? WHERE id = ? AND content_hash = ?",
+                    (stored, digest, len(content), source["id"], item["hash"]),
+                )
+                if updated.rowcount != 1:
+                    raise EditError("The file changed since this preview. Please ask for the edit again.")
+                clear_index(connection, source["id"])
+                write_index(connection, source["id"], source["filename"], parsed)
+                if item["kind"] == "edit":
+                    connection.execute(
+                        "INSERT INTO edits(source_id, summary, before_stored, before_hash, after_stored, after_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (source["id"], item["title"], source["stored_name"], source["content_hash"], stored, digest, now),
+                    )
+                else:
+                    connection.execute("UPDATE edits SET undone = 1 WHERE id = ?", (item["edit_id"],))
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            if written:
+                written.unlink(missing_ok=True)
+            if isinstance(exc, EditError):
+                raise
+            log.exception("Saving the edit failed")
+            raise EditError("The change could not be saved. Nothing was changed.") from exc
+    return {"source_id": source["id"], "filename": source["filename"], "title": item["title"], "edits": edit_history(source["id"])}
+
+
+def download_info(source_id: int) -> tuple[Path, str]:
+    source = _source_row(source_id)
+    name = Path(source["filename"])
+    edited = source["origin_hash"] != source["content_hash"]
+    path = UPLOAD_DIR / source["stored_name"]
+    if not path.is_file():
+        raise EditError("The stored file is missing.")
+    return path, f"{name.stem}_edited{name.suffix}" if edited else name.name
+
+
 # --------------------------------------------------------------------------- API
 
 class AskRequest(BaseModel):
@@ -513,6 +710,27 @@ def remove_source(source_id: int) -> dict[str, Any]:
     if not delete_source(source_id):
         raise HTTPException(status_code=404, detail="That file is no longer indexed.")
     return {"deleted": source_id}
+
+
+class ApplyRequest(BaseModel):
+    token: str = Field(min_length=10, max_length=100)
+
+
+@app.post("/api/edits/apply")
+def apply_edit_request(request: ApplyRequest) -> dict[str, Any]:
+    try:
+        return apply_pending(request.token)
+    except EditError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/sources/{source_id}/download")
+def download(source_id: int) -> FileResponse:
+    try:
+        path, name = download_info(source_id)
+    except EditError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(path, filename=name, media_type="application/octet-stream", headers={"X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/api/sources/{source_id}/preview")
