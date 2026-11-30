@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="VoxLayer is the voice-first intelligence layer for your business data." />
+    <title>VoxLayer — Ask your business anything</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="noise" aria-hidden="true"></div>
+    <header class="site-header">
+      <a class="brand" href="#top" aria-label="VoxLayer home">
+        <span class="brand-mark"><i></i><i></i><i></i></span>
+        <span>voxlayer</span>
+      </a>
+      <nav class="desktop-nav" aria-label="Main navigation">
+        <a href="#why">Why VoxLayer</a>
+        <a href="#how">How it works</a>
+        <a href="#connectors">Connectors</a>
+      </nav>
+      <a class="header-cta" href="app.html">Open workspace <span>↗</span></a>
+      <button class="menu-toggle" aria-label="Open menu" aria-expanded="false"><span></span><span></span></button>
+    </header>
+
+    <main id="top">
+      <section class="hero section-pad">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="eyebrow-dot"></span> Your data. In plain English.</p>
+          <h1>Stop searching.<br /><em>Start asking.</em></h1>
+          <p class="hero-lede">VoxLayer is the voice-first intelligence layer that turns the business data you already have into answers your whole team can use.</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="app.html">Try the workspace <span>↗</span></a>
+            <a class="text-link" href="#how">How it works <span>↓</span></a>
+          </div>
+          <div class="trust-row">
+            <div class="avatars" aria-hidden="true"><span>AM</span><span>JS</span><span>RK</span><span>+</span></div>
+            <p>Built for the people<br /><strong>who keep business moving.</strong></p>
+          </div>
+        </div>
+
+        <div class="hero-demo" aria-label="Interactive VoxLayer demo">
+          <div class="demo-orbit orbit-one"></div><div class="demo-orbit orbit-two"></div>
+          <div class="floating-label label-top"><span class="pulse-dot"></span> Live intelligence</div>
+          <div class="query-card glass-card">
+            <div class="card-topline"><span class="voice-icon"><span></span><span></span><span></span><span></span></span><span>Ask VoxLayer</span><span class="card-menu">•••</span></div>
+            <div class="query-body">
+              <p class="query-label">Your question</p>
+              <p class="query-text" id="queryText">“Which customers drove the most revenue this month?”</p>
+              <div class="waveform" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+              <div class="query-footer"><span class="listening"><i></i> Listening</span><span class="mono">00:08</span></div>
+            </div>
+          </div>
+          <div class="answer-card glass-card">
+            <div class="answer-heading"><span class="answer-check">✓</span><div><p class="query-label">VoxLayer found this</p><strong>Top customers by revenue</strong></div><span class="spark-icon">✦</span></div>
+            <div class="bar-chart" aria-label="Bar chart of top customers"><div class="bar-row"><span>Acme Co.</span><i style="--bar: 92%"></i><b>$184k</b></div><div class="bar-row"><span>Northstar</span><i style="--bar: 72%"></i><b>$143k</b></div><div class="bar-row"><span>Fieldwork</span><i style="--bar: 49%"></i><b>$97k</b></div><div class="bar-row"><span>Others</span><i style="--bar: 31%"></i><b>$61k</b></div></div>
+            <div class="answer-foot"><span><i class="green-dot"></i> Live from your CRM</span><span>View report ↗</span></div>
+          </div>
+          <div class="floating-label label-bottom"><span class="shield">◈</span> Permission-aware by default</div>
+        </div>
+      </section>
+
+      <section class="logo-strip section-pad" aria-label="Compatible tools"><p>Works with the systems your business already runs on</p><div class="logos"><span><b class="logo-symbol">◒</b> salesforce</span><span><b class="logo-symbol">▦</b> hubspot</span><span><b class="logo-symbol">◫</b> Snowflake</span><span><b class="logo-symbol">▥</b> SAP</span><span><b class="logo-symbol">◎</b> PostgreSQL</span></div></section>
+
+      <section class="value-section section-pad" id="why">
+        <div class="section-intro"><p class="eyebrow"><span class="eyebrow-dot"></span> The missing layer</p><h2>Your data is already<br /><em>speaking.</em></h2></div>
+        <div class="intro-side"><p>It’s just buried under tabs, filters, dashboards, and handoffs. VoxLayer gives every person on your team a direct line to the answers inside your business.</p><a class="arrow-link" href="#how">Meet your new data layer <span>↗</span></a></div>
+        <div class="feature-grid">
+          <article class="feature-card feature-dark"><div class="feature-number">01</div><div class="feature-icon icon-voice"><span></span><span></span><span></span><span></span></div><h3>Just say what<br />you need.</h3><p>No SQL. No dashboards to decode. Ask a question the way you’d ask a teammate.</p><div class="feature-caption">Natural language, finally.</div></article>
+          <article class="feature-card feature-lime"><div class="feature-number">02</div><div class="feature-icon icon-routing">↗</div><h3>One question.<br />Every system.</h3><p>VoxLayer connects the dots across your CRM, ERP, spreadsheets, and databases.</p><div class="mini-flow"><span>CRM</span><i>+</i><span>ERP</span><i>+</i><span>DB</span></div></article>
+          <article class="feature-card feature-paper"><div class="feature-number">03</div><div class="feature-icon icon-spark">✦</div><h3>Answers you<br />can trust.</h3><p>Every answer is grounded in live, authorised records — with the context to back it up.</p><div class="feature-caption">Clear source. Clear next step.</div></article>
+        </div>
+      </section>
+
+      <section class="how-section section-pad" id="how">
+        <div class="section-intro"><p class="eyebrow"><span class="eyebrow-dot"></span> From question to clarity</p><h2>A smarter way to<br /><em>move forward.</em></h2></div>
+        <div class="process-list"><div class="process-item"><span class="process-index">01</span><div><h3>Ask naturally</h3><p>Speak or type a question in the words you already use.</p></div><span class="process-arrow">↗</span></div><div class="process-item"><span class="process-index">02</span><div><h3>VoxLayer thinks across your stack</h3><p>It maps intent to the right data, validates the query, and respects every permission.</p></div><span class="process-arrow">↗</span></div><div class="process-item"><span class="process-index">03</span><div><h3>Get the signal, not the noise</h3><p>Receive a clear answer, visual, report, or next action — instantly.</p></div><span class="process-arrow">↗</span></div></div>
+      </section>
+
+      <section class="connect-section section-pad" id="connectors"><div class="connect-art"><div class="art-core"><span class="brand-mark"><i></i><i></i><i></i></span></div><div class="art-node node-a">CRM</div><div class="art-node node-b">ERP</div><div class="art-node node-c">SQL</div><div class="art-node node-d">CSV</div><div class="art-line line-a"></div><div class="art-line line-b"></div><div class="art-line line-c"></div><div class="art-line line-d"></div></div><div class="connect-copy"><p class="eyebrow"><span class="eyebrow-dot"></span> Your stack, connected</p><h2>Bring your<br /><em>whole business.</em></h2><p>From a spreadsheet on your desktop to the warehouse powering your operations, VoxLayer creates one intelligent conversation across it all.</p><a class="button button-dark" href="#demo">Explore integrations <span>↗</span></a></div></section>
+
+      <section class="cta-section section-pad" id="demo"><div class="cta-inner"><p class="eyebrow"><span class="eyebrow-dot"></span> The shortcut to clarity</p><h2>There’s a better way<br />to <em>know your business.</em></h2><p>See what your data can do when everyone can ask it anything.</p><a class="button button-primary" href="app.html">Open the prototype <span>↗</span></a></div><div class="cta-ring ring-one"></div><div class="cta-ring ring-two"></div></section>
+    </main>
+    <footer class="site-footer"><a class="brand" href="#top"><span class="brand-mark"><i></i><i></i><i></i></span><span>voxlayer</span></a><p>Voice-first intelligence for the real world.</p><div class="footer-links"><a href="#why">Why VoxLayer</a><a href="#how">How it works</a><a href="mailto:hello@voxlayer.ai">Contact ↗</a></div><span class="copyright">© 2026 VoxLayer</span></footer>
+    <script src="script.js"></script>
+  </body>
+</html>

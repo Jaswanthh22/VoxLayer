@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      * { box-sizing: border-box; }
+      body { margin: 0; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #0b1014; }
+      .voice-row { display: flex; align-items: center; gap: 10px; }
+      button { border: 1px solid #cbd5c9; border-radius: 999px; background: #eef2e8; color: #718a15; padding: 9px 14px; cursor: pointer; font-weight: 600; }
+      button.listening { background: #efc8c8; border-color: #d99d9d; color: #9a2929; }
+      .status { color: #7c8781; font-size: 12px; }
+      .transcript { color: #52605a; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    </style>
+  </head>
+  <body>
+    <div class="voice-row">
+      <button id="mic" type="button">🎙 Speak</button>
+      <span class="status" id="status">Voice input</span>
+      <span class="transcript" id="transcript"></span>
+    </div>
+    <script>
+      const send = (value) => window.parent.postMessage({ isStreamlitMessage: true, type: 'streamlit:setComponentValue', value }, '*');
+      const ready = () => window.parent.postMessage({ isStreamlitMessage: true, type: 'streamlit:componentReady', apiVersion: 1 }, '*');
+      const height = () => window.parent.postMessage({ isStreamlitMessage: true, type: 'streamlit:setFrameHeight', height: document.body.scrollHeight }, '*');
+      const mic = document.querySelector('#mic');
+      const status = document.querySelector('#status');
+      const transcriptView = document.querySelector('#transcript');
+      const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      let recognition;
+      let listening = false;
+      let transcript = '';
+      let interim = '';
+      let stopRequested = false;
+      let recognitionActive = false;
+      let pendingStartMode = null;
+      let fnDown = false;
+      let fnDownAt = 0;
+      let lastFnRelease = 0;
+      let keyboardMode = 'button';
+      let toggleTapPending = false;
+      let silenceTimer = null;
+      const SILENCE_MS = 1800; // pause that counts as "finished speaking"
+
+      const finish = () => {
+        window.clearTimeout(silenceTimer);
+        const text = `${transcript}${interim}`.trim(); // include words not finalised yet
+        transcript = '';
+        interim = '';
+        listening = false;
+        mic.classList.remove('listening');
+        mic.textContent = '🎙 Speak';
+        if (text) status.textContent = 'Captured — asking…';
+        else if (status.textContent.startsWith('Listening') || status.textContent.startsWith('Hearing')) status.textContent = 'No speech detected — try again';
+        if (text) send({ text, id: Date.now() });
+      };
+
+      if (!Recognition) {
+        mic.disabled = true;
+        status.textContent = 'Use Chrome or Edge for voice input';
+      } else {
+        recognition = new Recognition();
+        recognition.lang = 'en-IN';
+        recognition.interimResults = true;
+        recognition.continuous = true;
+        const start = (mode = 'button') => {
+          if (listening && !stopRequested) return;
+          if (recognitionActive) {
+            pendingStartMode = mode;
+            stopRequested = true;
+            try { recognition.stop(); } catch (error) { /* already stopping */ }
+            return;
+          }
+          transcript = '';
+          interim = '';
+          stopRequested = false;
+          keyboardMode = mode;
+          listening = true;
+          mic.classList.add('listening');
+          mic.textContent = '■ Stop listening';
+          status.textContent = 'Listening… speak now';
+          try {
+            recognition.start();
+            recognitionActive = true;
+          } catch (error) {
+            finish();
+          }
+        };
+        const stop = () => {
+          if (!listening && !recognitionActive) return;
+          pendingStartMode = null;
+          stopRequested = true;
+          listening = false;
+          try { recognition.stop(); } catch (error) { finish(); }
+        };
+        mic.addEventListener('click', () => (listening ? stop() : start('button')));
+        recognition.addEventListener('result', (event) => {
+          interim = '';
+          for (let index = event.resultIndex; index < event.results.length; index += 1) {
+            const text = event.results[index][0].transcript;
+            if (event.results[index].isFinal) transcript += `${text} `;
+            else interim += text;
+          }
+          transcriptView.textContent = `${transcript}${interim}`.trim();
+          status.textContent = interim ? 'Hearing you…' : 'Listening… pause to send';
+          window.clearTimeout(silenceTimer);
+          // Holding the shortcut: releasing it sends. Otherwise a pause sends.
+          if (listening && keyboardMode !== 'hold') silenceTimer = window.setTimeout(stop, SILENCE_MS);
+          height();
+        });
+        recognition.addEventListener('error', (event) => {
+          status.textContent = event.error === 'not-allowed' ? 'Microphone permission blocked' : 'Voice input failed — try again';
+          if (['not-allowed', 'audio-capture', 'service-not-allowed'].includes(event.error)) stopRequested = true;
+        });
+        recognition.addEventListener('end', () => {
+          recognitionActive = false;
+          if (pendingStartMode) {
+            const mode = pendingStartMode;
+            pendingStartMode = null;
+            window.setTimeout(() => start(mode), 0);
+            return;
+          }
+          if (listening && keyboardMode === 'toggle' && !stopRequested) {
+            window.setTimeout(() => {
+              if (!listening || keyboardMode !== 'toggle' || stopRequested) return;
+              try { recognition.start(); recognitionActive = true; } catch (error) { /* retry on next end */ }
+            }, 120);
+            return;
+          }
+          finish();
+          stopRequested = false;
+        });
+        const isVoiceKey = (event) => ['Fn', 'FnLeft', 'FnRight', 'Globe'].includes(event.key) || ['Fn', 'FnLeft', 'FnRight', 'Globe'].includes(event.code) || (event.code === 'Space' && event.ctrlKey && event.shiftKey);
+        window.addEventListener('keydown', (event) => {
+          if (!isVoiceKey(event) || event.repeat || fnDown) return;
+          event.preventDefault();
+          fnDown = true;
+          fnDownAt = Date.now();
+          const now = Date.now();
+          if (listening && keyboardMode === 'toggle') {
+            if (lastFnRelease && now - lastFnRelease < 450) {
+              lastFnRelease = 0;
+              toggleTapPending = false;
+              keyboardMode = 'button';
+              stop();
+            } else {
+              toggleTapPending = true;
+            }
+            return;
+          }
+          if (!listening && lastFnRelease && now - lastFnRelease < 450) {
+            lastFnRelease = 0;
+            start('toggle');
+            return;
+          }
+          if (!listening) start('hold');
+        });
+        window.addEventListener('keyup', (event) => {
+          // Releasing any key of Ctrl+Shift+Space ends the hold, in whatever order they come up.
+          const released = isVoiceKey(event) || (fnDown && (event.code === 'Space' || ['Control', 'Shift'].includes(event.key)));
+          if (!released || !fnDown) return;
+          event.preventDefault();
+          fnDown = false;
+          const pressDuration = Date.now() - fnDownAt;
+          if (keyboardMode === 'hold') {
+            keyboardMode = 'button';
+            stop();
+            lastFnRelease = pressDuration < 450 ? Date.now() : 0;
+          } else if (keyboardMode === 'toggle' && toggleTapPending) {
+            toggleTapPending = false;
+            lastFnRelease = Date.now();
+          }
+        });
+        window.addEventListener('blur', () => {
+          if (fnDown && keyboardMode === 'hold') stop();
+          fnDown = false;
+        });
+      }
+      window.addEventListener('message', (event) => {
+        if (event.data?.type === 'streamlit:render') height();
+      });
+      ready();
+      height();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VoxLayer Workspace</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="app.css" />
+    <style>
+      .mic-button { display: grid; place-items: center; transition: background .2s, color .2s, transform .2s; }
+      .mic-button:hover { background: #d0f758; color: #0b1014; transform: scale(1.04); }
+      .mic-button.listening { background: #efc8c8; color: #a22e2e; animation: mic-pulse 1.3s infinite; }
+      .mic-glyph { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+      @keyframes mic-pulse { 50% { box-shadow: 0 0 0 6px rgba(162, 46, 46, .12); } }
+      .summary-card { background: #eef4df; border: 1px solid #dce7c6; border-radius: 12px; padding: 15px 17px; margin-bottom: 18px; }
+      .summary-label { color: #8aa61c; font: 9px 'DM Mono', monospace; letter-spacing: .08em; text-transform: uppercase; margin-bottom: 7px; }
+      .summary-card p { margin: 0; color: #263029; font-size: 16px; line-height: 1.45; }
+      .grounded-answer { margin-bottom: 18px; }
+      .grounded-answer .answer-copy { margin-top: 0; }
+      .ai-warning { margin: -8px 0 17px; padding: 9px 11px; border-radius: 8px; background: #fff7df; color: #8a6a20; font: 10px 'DM Mono', monospace; }
+      .ai-warning code { color: #5c4817; }
+      .sources-used { margin-top: 18px; padding-top: 15px; border-top: 1px solid #e1e7df; }
+      .source-detail { display: flex; flex-wrap: wrap; gap: 5px; color: #738079; font: 10px 'DM Mono', monospace; margin: 6px 0; }
+      .source-detail strong { color: #4d5b54; font-weight: 500; }
+      .conversation.has-messages { align-items: flex-start; justify-content: flex-start; overflow-y: auto; padding: 4px 2px 18px; }
+      .message-list { width: 100%; max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 15px; }
+      .chat-message { border-radius: 14px; padding: 15px 17px; animation: message-in .2s ease-out; }
+      .chat-message.user { align-self: flex-end; max-width: min(78%, 580px); background: #0b1014; color: #f5f6f0; border-bottom-right-radius: 4px; }
+      .chat-message.user .message-label { color: #a9c33c; }
+      .chat-message.user p { margin: 5px 0 0; font-size: 13px; line-height: 1.45; }
+      .chat-message.assistant { width: 100%; background: #fff; border: 1px solid #e0e6dc; box-shadow: 0 8px 22px rgba(28, 43, 24, .04); border-bottom-left-radius: 4px; }
+      .message-label { font: 9px 'DM Mono', monospace; letter-spacing: .08em; text-transform: uppercase; }
+      @keyframes message-in { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+      .demo-card { margin-top: 15px; padding: 16px; border: 1px solid #dce4d6; border-radius: 12px; background: #fff; }
+      .demo-card h3 { margin: 6px 0 4px; font-size: 14px; letter-spacing: -.04em; }
+      .demo-card p { margin: 0 0 11px; color: #87918b; font-size: 10px; line-height: 1.45; }
+      .demo-file-name { font: 9px 'DM Mono', monospace; color: #5d6a62; margin: 8px 0 6px; }
+      .demo-preview { width: 100%; border-collapse: collapse; font: 8px 'DM Mono', monospace; color: #6f7b74; }
+      .demo-preview th, .demo-preview td { padding: 5px 3px; border-top: 1px solid #edf0ea; text-align: left; white-space: nowrap; }
+      .demo-preview th { color: #9aa39d; font-weight: 500; }
+      .demo-load { width: 100%; margin-top: 11px; border: 0; border-radius: 999px; padding: 9px 10px; background: #d0f758; color: #0b1014; font: 10px 'Manrope', sans-serif; font-weight: 800; cursor: pointer; }
+      .demo-load:disabled { opacity: .6; cursor: wait; }
+      .source-item > div { min-width: 0; flex: 1; }
+      .source-item.selected { background: #e6eed0; border-radius: 8px; padding-left: 8px; padding-right: 4px; }
+      .source-open { flex: 1; min-width: 0; display: flex; gap: 10px; align-items: flex-start; border: 0; background: none; padding: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+      .source-open > div { min-width: 0; flex: 1; }
+      .source-open:hover strong { text-decoration: underline; }
+      .preview-panel { background: #fff; border: 1px solid #dce4d6; border-radius: 14px; margin: 18px 0; overflow: hidden; flex-shrink: 0; min-width: 0; }
+      .preview-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; }
+      .preview-head strong { font-size: 13px; overflow-wrap: anywhere; }
+      .preview-head small { display: block; margin-top: 3px; font: 10px 'DM Mono', monospace; color: #7c8681; }
+      .preview-head button, .scope-bar button { border: 1px solid #d7dfd4; background: none; border-radius: 999px; padding: 6px 11px; font: 10px 'DM Mono', monospace; color: #5d6a62; cursor: pointer; white-space: nowrap; }
+      .preview-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px; }
+      .preview-tabs button { border: 0; background: #f1f4ec; border-radius: 8px; padding: 6px 10px; margin-bottom: 10px; font-size: 11px; cursor: pointer; }
+      .preview-tabs button.active { background: #0b1014; color: #fff; }
+      .preview-scroll { max-height: 230px; overflow: auto; border-top: 1px solid #edf0ea; border-bottom: 1px solid #edf0ea; }
+      .preview-scroll td, .preview-scroll th { white-space: nowrap; padding: 8px 13px; }
+      .preview-questions { display: flex; flex-wrap: wrap; gap: 7px; padding: 12px 16px; }
+      .preview-questions button { border: 1px solid #cfdab6; background: #f3f8e4; border-radius: 999px; padding: 7px 12px; font: 11px 'Manrope', sans-serif; color: #44520f; cursor: pointer; }
+      .preview-questions button:hover { background: #d0f758; }
+      .scope-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 8px; font: 11px 'DM Mono', monospace; color: #5d6a62; }
+      .scope-bar b { color: #0b1014; overflow-wrap: anywhere; }
+      .ask-dock { position: sticky; bottom: 0; z-index: 5; background: #f5f6f0; padding-block: 6px 12px; }
+      .conversation.has-messages { overflow: visible; }
+      .chat-message { scroll-margin: 16px 0 170px; }
+      .preview-scroll { scrollbar-width: thin; }
+      [hidden] { display: none !important; }
+      .chat-area { min-width: 0; }
+      .source-remove { border: 0; background: none; color: #99a19d; font: 11px 'DM Mono', monospace; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+      .source-remove:hover, .source-remove.armed { background: #efc8c8; color: #a22e2e; }
+    </style>
+  </head>
+  <body>
+    <header class="app-header">
+      <a class="brand" href="index.html"><span class="brand-mark"><i></i><i></i><i></i></span><span>voxlayer</span></a>
+      <div class="header-context"><span class="status-dot"></span><span>Local workspace</span><span class="divider"></span><span id="syncStatus">Waiting for data</span></div>
+      <a class="back-link" href="index.html">Back to site ↗</a>
+    </header>
+    <main class="workspace">
+      <aside class="sidebar">
+        <div class="sidebar-label">Data workspace</div>
+        <section class="upload-card" id="dropzone">
+          <div class="upload-icon">↑</div>
+          <h2>Bring your data</h2>
+          <p>Drop Excel or CSV files here to build your searchable workspace.</p>
+          <label class="upload-button" for="fileInput">Choose files <span>↗</span></label>
+          <input id="fileInput" type="file" accept=".xlsx,.xlsm,.csv,.tsv" multiple hidden />
+          <small>Files are stored on this machine. With Gemini on, matching rows are sent to Google.</small>
+        </section>
+        <section class="demo-card">
+          <p class="kicker">See it in action</p>
+          <h3>Demo workspace</h3>
+          <p>Preview the sample sales data before loading it. The demo also includes inventory and customer files.</p>
+          <div class="demo-file-name">demo_sales.csv · 6 rows</div>
+          <table class="demo-preview"><thead><tr><th>Customer</th><th>Revenue</th><th>Date</th></tr></thead><tbody><tr><td>Acme Co.</td><td>184000</td><td>Nov 04</td></tr><tr><td>Northstar</td><td>143000</td><td>Nov 06</td></tr><tr><td>Fieldwork</td><td>97000</td><td>Nov 08</td></tr></tbody></table>
+          <button class="demo-load" id="loadDemoButton" type="button">Load all demo files</button>
+        </section>
+        <div class="sidebar-label sources-heading">Connected files <span id="fileCount">0</span></div>
+        <div id="sourceList" class="source-list"><div class="empty-source">No files yet.<br />Your sources will appear here.</div></div>
+        <div class="sidebar-note"><span>✦</span><p><strong>Grounded answers</strong><br />Every result shows the file and sheet it came from.</p></div>
+      </aside>
+      <section class="chat-area">
+        <div class="chat-heading"><div><p class="kicker">VoxLayer intelligence</p><h1>Ask your business<br /><em>anything.</em></h1></div><div class="stats"><span><b id="rowCount">0</b> rows indexed</span><span><b id="sheetCount">0</b> sheets mapped</span></div></div>
+        <section class="preview-panel" id="previewPanel" aria-label="File preview" hidden>
+          <div class="preview-head"><div><strong id="previewTitle"></strong><small id="previewMeta"></small></div><button type="button" id="previewClose" aria-label="Close preview">Close ×</button></div>
+          <div class="preview-tabs" id="previewTabs"></div>
+          <div class="preview-scroll"><table class="answer-table" id="previewTable"></table></div>
+          <div class="preview-questions" id="previewQuestions"></div>
+        </section>
+        <div class="conversation" id="conversation">
+          <div class="welcome-state" id="welcomeState"><div class="welcome-mark"><span class="brand-mark"><i></i><i></i><i></i></span></div><p class="kicker">Ready when you are</p><h2>Ask a question about<br />your uploaded files.</h2><p class="welcome-copy">Try a question below, or say it out loud with the microphone.</p><div class="suggestion-grid"><button data-question="Which customers drove the most revenue?">Top customers by revenue <span>↗</span></button><button data-question="Which products are running low on stock?">Products running low <span>↗</span></button><button data-question="How many records are in my data?">Count my records <span>↗</span></button></div></div>
+          <div id="messageList" class="message-list" aria-live="polite"></div>
+        </div>
+        <div class="ask-dock"><div class="scope-bar" id="scopeBar" hidden><span>Asking only:</span><b id="scopeLabel"></b><button type="button" id="scopeClear">Ask all files</button></div>
+        <form class="ask-bar" id="askForm"><button class="mic-button" type="button" id="micButton" aria-label="Use voice input" aria-pressed="false"><svg class="mic-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14.5a3.5 3.5 0 0 0 3.5-3.5V6a3.5 3.5 0 0 0-7 0v5a3.5 3.5 0 0 0 3.5 3.5Z"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4M8 22h8"/></svg></button><input id="questionInput" autocomplete="off" placeholder="Ask about your data…" /><button class="ask-button" type="submit">Ask VoxLayer <span>↗</span></button></form>
+        <div class="input-hint"><span id="voiceHint">Click the mic and speak, or hold Ctrl+Shift+Space · sends automatically ·</span> Your questions are answered only from indexed files.</div></div>
+      </section>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>
