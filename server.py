@@ -7,6 +7,7 @@ import logging
 import os
 import secrets
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -46,10 +47,15 @@ def load_env_file(path: Path) -> None:
 
 load_env_file(ROOT / ".env")
 
-DATA_DIR = Path(os.getenv("VOXLAYER_DATA_DIR") or ROOT / "data")
+# On Vercel only the temp folder is writable. Each instance has its own, and it is lost when the instance stops.
+ON_VERCEL = bool(os.getenv("VERCEL"))
+DATA_DIR = Path(os.getenv("VOXLAYER_DATA_DIR") or (Path(tempfile.gettempdir()) / "voxlayer" if ON_VERCEL else ROOT / "data"))
 UPLOAD_DIR = DATA_DIR / "uploads"
 DB_PATH = DATA_DIR / "voxlayer.db"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+# Vercel rejects request bodies over 4.5 MB before they reach this app; leave room for the form encoding.
+UPLOAD_LIMIT = 4 * 1024 * 1024 if ON_VERCEL else MAX_FILE_BYTES
 
 # Bump when parsing changes: stored uploads are then re-indexed on startup.
 PARSER_VERSION = 2
@@ -108,6 +114,9 @@ def init_db() -> None:
                 sheet_name TEXT NOT NULL, table_name TEXT NOT NULL UNIQUE,
                 columns_json TEXT NOT NULL, row_count INTEGER NOT NULL DEFAULT 0)"""
         )
+        if ON_VERCEL and not connection.execute("SELECT 1 FROM sqlite_sequence WHERE name = 'sources'").fetchone():
+            # Start ids at a random point, so an id from another instance is "not found" rather than someone else's file.
+            connection.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('sources', ?)", (secrets.randbelow(2**48),))
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(sources)")}
         if "content_hash" not in columns:
             connection.execute("ALTER TABLE sources ADD COLUMN content_hash TEXT")
@@ -697,6 +706,8 @@ def status() -> dict[str, Any]:
         "sheets": sum(s["sheet_count"] for s in active),
         "ai_enabled": ai_enabled(),
         "ai_provider": "Gemini",
+        "max_upload_bytes": UPLOAD_LIMIT,
+        "temporary_storage": ON_VERCEL,
     }
 
 

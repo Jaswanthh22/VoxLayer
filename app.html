@@ -87,7 +87,7 @@
   <body>
     <header class="app-header">
       <a class="brand" href="index.html"><span class="brand-mark"><i></i><i></i><i></i></span><span>voxlayer</span></a>
-      <div class="header-context"><span class="status-dot"></span><span>Local workspace</span><span class="divider"></span><span id="syncStatus">Waiting for data</span></div>
+      <div class="header-context"><span class="status-dot"></span><span id="workspaceLabel">Local workspace</span><span class="divider"></span><span id="syncStatus">Waiting for data</span></div>
       <a class="back-link" href="index.html">Back to site ↗</a>
     </header>
     <main class="workspace">
@@ -99,7 +99,7 @@
           <p>Drop Excel or CSV files here to build your searchable workspace.</p>
           <label class="upload-button" for="fileInput">Choose files <span>↗</span></label>
           <input id="fileInput" type="file" accept=".xlsx,.xlsm,.csv,.tsv" multiple hidden />
-          <small>Files are stored on this machine. With Gemini on, matching rows are sent to Google.</small>
+          <small id="storageNote">Files are stored on this machine. With Gemini on, matching rows are sent to Google.</small>
         </section>
         <section class="demo-card">
           <p class="kicker">See it in action</p>

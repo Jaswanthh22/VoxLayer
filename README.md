@@ -68,7 +68,7 @@ Add a [Google AI Studio](https://aistudio.google.com/) key to `.env` and restart
 |---|---|---|
 | `GEMINI_API_KEY` | Turns on Gemini answers and summaries | empty (off) |
 | `GEMINI_MODEL` | Gemini model to use | `gemini-2.5-flash` |
-| `VOXLAYER_DATA_DIR` | Where uploads and the database are stored | `./data` |
+| `VOXLAYER_DATA_DIR` | Where uploads and the database are stored | `./data` (a temporary folder on Vercel) |
 
 If Gemini fails, the app shows the error and falls back to the calculated answer or the matching rows.
 
@@ -145,6 +145,7 @@ flowchart LR
 | `streamlit_app.py`, `voice_component/` | Streamlit app and its voice input |
 | `test_voxlayer.py` | Tests |
 | `render.yaml` | Render configuration |
+| `vercel.json`, `pyproject.toml`, `.vercelignore` | Vercel configuration and web app dependencies |
 
 ### API
 
@@ -183,11 +184,13 @@ The tests use a temporary data folder and never call Gemini.
 
 **Render:** create a Blueprint from this repository. `render.yaml` runs the Streamlit app. To use Gemini, add `GEMINI_API_KEY` as an environment variable.
 
-Uploads are kept on local disk, so without persistent storage they can be lost when a hosted app restarts.
+**Vercel:** import this repository and deploy; no settings are needed. `vercel.json` selects the FastAPI web app and `pyproject.toml` lists its dependencies (the Streamlit app is too large for Vercel). To use Gemini, add `GEMINI_API_KEY` as an environment variable and redeploy. Files are limited to 4 MB each. Storage on Vercel is temporary and separate for each running instance, so **uploads and edits can disappear at any time**: use it as a demo, and run the app locally or on a server with a disk for real work.
+
+On other hosts, uploads are kept on local disk, so without persistent storage they can be lost when a hosted app restarts.
 
 ## Privacy and security
 
-- Uploads and the database stay in `data/` on the machine running the app. `data/` and `.env` are ignored by Git.
+- Uploads and the database stay in `data/` on the machine running the app (on Vercel, in its temporary folder). `data/` and `.env` are ignored by Git.
 - With Gemini on, questions and the relevant rows or results are sent to Google.
 - Browser speech recognition may send audio to the browser vendor.
 - The web server only exposes a fixed list of public files. Don't serve this folder with `python3 -m http.server`, which would expose `.env` and the database.

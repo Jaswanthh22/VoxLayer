@@ -24,6 +24,8 @@ let scope = null;
 let previewData = null;
 let previewSheet = 0;
 let previewRequest = 0;
+// Set from /api/status: the largest upload this deployment accepts.
+let maxUploadBytes = Infinity;
 
 function renderScope() {
   scopeBar.hidden = !scope;
@@ -87,6 +89,11 @@ async function refreshStatus() {
   const status = await statusResponse.json();
   const sources = await sourcesResponse.json();
   const ids = sources.map((source) => source.id);
+  maxUploadBytes = status.max_upload_bytes || Infinity;
+  if (status.temporary_storage) {
+    document.querySelector('#workspaceLabel').textContent = 'Shared demo';
+    document.querySelector('#storageNote').textContent = `Public demo: files up to ${Math.floor(maxUploadBytes / 1048576)} MB are stored temporarily, can be seen and edited by other visitors, and may disappear at any time. With Gemini on, matching rows are sent to Google.`;
+  }
   if (scope && !scope.ids.every((id) => ids.includes(id))) scope = null;
   if (previewData && !ids.includes(previewData.id)) closePreview();
   rowCount.textContent = number(status.rows);
@@ -101,19 +108,34 @@ async function refreshStatus() {
 
 async function uploadFiles(files) {
   if (!files.length) return;
-  const body = new FormData();
-  [...files].forEach((file) => body.append('files', file));
   syncStatus.textContent = 'Indexing…';
   let notice = '';
   try {
-    const response = await fetch('/api/upload', { method: 'POST', body });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.detail || 'Upload failed');
+    // One request per file, so several files together don't exceed the host's request limit.
+    const result = { uploaded: [], skipped: [], errors: [] };
+    for (const file of [...files]) {
+      const reject = (error) => result.errors.push({ filename: file.name, error });
+      if (file.size > maxUploadBytes) {
+        reject(`larger than ${Math.floor(maxUploadBytes / 1048576)} MB`);
+        continue;
+      }
+      const body = new FormData();
+      body.append('files', file);
+      try {
+        const response = await fetch('/api/upload', { method: 'POST', body });
+        const reply = await response.json().catch(() => null); // hosts can answer with a plain-text error page
+        if (response.ok && reply) ['uploaded', 'skipped', 'errors'].forEach((key) => result[key].push(...(reply[key] || [])));
+        else if (typeof reply?.detail === 'string') reject(reply.detail.replace(`${file.name}: `, ''));
+        else reject(response.status === 413 ? 'too large for this server' : `upload failed (HTTP ${response.status})`);
+      } catch (error) {
+        reject('could not reach the server');
+      }
+    }
     await refreshStatus();
-    if (result.errors?.length) notice = `Not indexed: ${result.errors.map((item) => `${item.filename} (${item.error})`).join('; ')}`;
-    else if (result.skipped?.length && !result.uploaded?.length) notice = 'Already indexed';
+    if (result.errors.length) notice = `Not indexed: ${result.errors.map((item) => `${item.filename} (${item.error})`).join('; ')}`;
+    else if (result.skipped.length && !result.uploaded.length) notice = 'Already indexed';
     if (notice) syncStatus.textContent = notice;
-    const added = [...(result.uploaded || []), ...(result.skipped || [])];
+    const added = [...result.uploaded, ...result.skipped];
     if (added.length) {
       await openPreview(added[0].id);
       setScope(added.map((item) => item.id), added.length === 1 ? added[0].filename : `${added.length} uploaded files`);

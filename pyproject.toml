@@ -1,0 +1,10 @@
+# Dependencies of the web app (server.py) only. Vercel installs from here, because Streamlit
+# exceeds its function size limit. The Streamlit app installs from requirements.txt.
+[project]
+name = "voxlayer"
+version = "0.2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "python-multipart>=0.0.9,<1",
+]
